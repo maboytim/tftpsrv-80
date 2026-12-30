@@ -98,4 +98,4 @@ Assemble the .asm files using your preferred Z80 macro assembler (such as zmac, 
 
 License
 
-This project is released under the MIT License. See LICENSE for details.
+This project is released under the Unlicense License. See LICENSE for details.
