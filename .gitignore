@@ -1,11 +1,8 @@
 # Compiled binaries (distribute via GitHub Releases instead)
-*.exe
-*.cmd
 *.o
 *.obj
 
 # Assembler listings & temporary outputs
-*.lst
 *.sym
 *.rel
 *.hex
