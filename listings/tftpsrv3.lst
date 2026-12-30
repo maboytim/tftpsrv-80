@@ -1,0 +1,2073 @@
+                00001 ; ==============================================================================
+                00002 ; TFTP Server + ICMP Ping Server over SLIP for TRS-80 Model III (LDOS 5.x)
+                00003 ;
+                00004 ; Usage:
+                00005 ;   TFTPSRV              (uses default DOS drive)
+                00006 ;   TFTPSRV :1           (forces all TFTP file operations to Drive :1)
+                00007 ;   TFTPSRV 1            (also accepts bare drive digit 0-7)
+                00008 ;   TFTPSRV -D :1        (also accepts -D :1, -D 1, or /D:1)
+                00009 ;
+                00010 ; ==============================================================================
+                00011 
+                00012         ORG     5200H           ; Safe RAM execution address
+                00013 
+                00014 ; --- LDOS 5.x System Vectors (Model I / III) ---
+    = 0013      00015 DOS_GET     EQU 0013H           ; @GET   - Read byte from FCB (DE) into A (Z=1 OK)
+    = 001B      00016 DOS_PUT     EQU 001BH           ; @PUT   - Write byte in C to FCB (DE) (Z=1 OK)
+    = 002B      00017 DOS_KBD     EQU 002BH           ; @KBD   - Non-blocking keyboard scan
+    = 402D      00018 DOS_EXIT    EQU 402DH           ; @EXIT  - Normal return to LDOS READY
+    = 4467      00019 DOS_DSPLY   EQU 4467H           ; @DSPLY - Display line terminated by 0DH/03H
+    = 441C      00020 DOS_FSPEC   EQU 441CH           ; @FSPEC - Parse filename into FCB
+    = 4420      00021 DOS_INIT    EQU 4420H           ; @INIT  - Open/Create disk file
+    = 4424      00022 DOS_OPEN    EQU 4424H           ; @OPEN  - Open existing disk file
+    = 4428      00023 DOS_CLOSE   EQU 4428H           ; @CLOSE - Close disk file
+    = 4409      00024 DOS_ERROR   EQU 4409H           ; @ERROR - Display DOS error code
+                00025 
+                00026 ; --- Model I / III / 4 RS-232 UART Ports (TR1602) ---
+    = 00E8      00027 UART_RESET  EQU 0E8H            ; Master Reset
+    = 00E9      00028 UART_BAUD   EQU 0E9H            ; Baud Rate Generator
+    = 00EA      00029 UART_CTRL   EQU 0EAH            ; Control / Status Register
+    = 00EB      00030 UART_DATA   EQU 0EBH            ; TX / RX Data Register
+                00031 
+                00032 ; --- SLIP Framing Constants (RFC 1055) ---
+    = 00C0      00033 SLIP_END     EQU 0C0H           ; Frame End
+    = 00DB      00034 SLIP_ESC     EQU 0DBH           ; Frame Escape
+    = 00DC      00035 SLIP_ESC_END EQU 0DCH           ; Transposed Frame End
+    = 00DD      00036 SLIP_ESC_ESC EQU 0DDH           ; Transposed Frame Escape
+                00037 
+                00038 ; --- IP / ICMP / TFTP Constants ---
+    = 0001      00039 IP_PROTO_ICMP    EQU 1          ; ICMP Protocol
+    = 0011      00040 IP_PROTO_UDP     EQU 17         ; UDP Protocol
+                00041 
+    = 0000      00042 ICMP_ECHO_REPLY  EQU 0          ; ICMP Echo Reply
+    = 0008      00043 ICMP_ECHO_REQ    EQU 8          ; ICMP Echo Request
+                00044 
+    = 0045      00045 TFTP_SERVER_PORT EQU 69         ; Standard TFTP UDP Port 69
+                00046 
+    = 0001      00047 TFTP_RRQ         EQU 1          ; Read Request (Client downloads from TRS-80)
+    = 0002      00048 TFTP_WRQ         EQU 2          ; Write Request (Client uploads to TRS-80)
+    = 0003      00049 TFTP_DATA        EQU 3          ; Data Packet
+    = 0004      00050 TFTP_ACK         EQU 4          ; Acknowledgment
+    = 0005      00051 TFTP_ERR         EQU 5          ; Error Packet
+                00052 
+                00053 ; --- Server State Constants ---
+    = 0000      00054 STATE_IDLE       EQU 0          ; Waiting for RRQ, WRQ, or Ping
+    = 0001      00055 STATE_RRQ        EQU 1          ; Sending file to client (waiting for ACK)
+    = 0002      00056 STATE_WRQ        EQU 2          ; Receiving file from client (waiting for DATA)
+                00057 
+                00058 ; ==============================================================================
+                00059 ; ENTRY POINT (HL points to LDOS command-line arguments)
+                00060 ; ==============================================================================
+                00061 START:
+5200  CD3452    00062         CALL    PARSE_CMD_LINE   ; Parse optional drive argument (e.g. :1 or 1)
+5203  DA2B52    00063         JP      C, CMD_USAGE_ERR ; Exit cleanly if invalid command-line syntax
+                00064 
+5206  CD9152    00065         CALL    DETECT_TIMER_PTR ; Probe Model III LDOS TIMER$ at 4288H / 4040H
+5209  CD3F5B    00066         CALL    INIT_RS232
+                00067 
+520C  AF        00068         XOR     A
+520D  32015E    00069         LD      (SRV_STATE), A  ; Start in STATE_IDLE
+                00070 
+5210  21EC5B    00071         LD      HL, MSG_BANNER
+5213  CD6744    00072         CALL    DOS_DSPLY
+5216  21245C    00073         LD      HL, MSG_NETCFG
+5219  CD6744    00074         CALL    DOS_DSPLY
+521C  21595C    00075         LD      HL, MSG_DRVCFG
+521F  CD6744    00076         CALL    DOS_DSPLY
+5222  216F5C    00077         LD      HL, MSG_LISTEN
+5225  CD6744    00078         CALL    DOS_DSPLY
+                00079 
+5228  C3C352    00080         JP      MAIN_LOOP       ; Enter main server loop
+                00081 
+                00082 CMD_USAGE_ERR:
+522B  21CA5B    00083         LD      HL, MSG_USAGE
+522E  CD6744    00084         CALL    DOS_DSPLY
+5231  C32D40    00085         JP      DOS_EXIT
+                00086 
+                00087 ; ==============================================================================
+                00088 ; PARSE COMMAND-LINE DRIVE OPTION
+                00089 ; HL points to command-line buffer terminated by 0DH in LDOS 5.x.
+                00090 ; Accepts:
+                00091 ;   TFTPSRV              -> TARGET_DRIVE = 0FFH (default DOS drive)
+                00092 ;   TFTPSRV :1           -> TARGET_DRIVE = '1'  (forces Drive :1)
+                00093 ;   TFTPSRV 1            -> TARGET_DRIVE = '1'  (forces Drive :1)
+                00094 ;   TFTPSRV -D :1        -> TARGET_DRIVE = '1'  (forces Drive :1)
+                00095 ;   TFTPSRV /D:1         -> TARGET_DRIVE = '1'  (forces Drive :1)
+                00096 ; Returns Carry = 0 on valid args, Carry = 1 on syntax/range error
+                00097 ; ==============================================================================
+                00098 PARSE_CMD_LINE:
+5234  3EFF      00099         LD      A, 0FFH
+5236  32FC5D    00100         LD      (TARGET_DRIVE), A
+                00101 
+                00102 SKIP_CMD_SP:
+5239  7E        00103         LD      A, (HL)
+523A  FE20      00104         CP      ' '
+523C  2003      00105         JR      NZ, CHK_CMD_END
+523E  23        00106         INC     HL
+523F  18F8      00107         JR      SKIP_CMD_SP
+                00108 
+                00109 CHK_CMD_END:
+5241  FE0D      00110         CP      0DH             ; End of command line -> use default drive
+5243  2848      00111         JR      Z, CMD_OK
+                00112 
+                00113         ; Check for optional '-D' or '/D' flag prefix
+5245  FE2D      00114         CP      '-'
+5247  2806      00115         JR      Z, PARSE_D_FLAG
+5249  FE2F      00116         CP      '/'
+524B  2802      00117         JR      Z, PARSE_D_FLAG
+524D  1811      00118         JR      PARSE_DRV_SPEC
+                00119 
+                00120 PARSE_D_FLAG:
+524F  23        00121         INC     HL
+5250  7E        00122         LD      A, (HL)
+5251  E65F      00123         AND     5FH             ; Uppercase
+5253  FE44      00124         CP      'D'
+5255  2038      00125         JR      NZ, CMD_ERR
+5257  23        00126         INC     HL
+                00127 
+                00128 SKIP_FLAG_SP:
+5258  7E        00129         LD      A, (HL)
+5259  FE20      00130         CP      ' '
+525B  2003      00131         JR      NZ, PARSE_DRV_SPEC
+525D  23        00132         INC     HL
+525E  18F8      00133         JR      SKIP_FLAG_SP
+                00134 
+                00135 PARSE_DRV_SPEC:
+5260  FE3A      00136         CP      ':'             ; Optional leading colon (e.g. ':1')
+5262  2002      00137         JR      NZ, CHK_DRV_DIGIT
+5264  23        00138         INC     HL
+5265  7E        00139         LD      A, (HL)
+                00140 
+                00141 CHK_DRV_DIGIT:
+5266  FE30      00142         CP      '0'
+5268  3825      00143         JR      C, CMD_ERR
+526A  FE38      00144         CP      '7' + 1         ; LDOS supports drives 0..7
+526C  3021      00145         JR      NC, CMD_ERR
+526E  32FC5D    00146         LD      (TARGET_DRIVE), A
+                00147 
+                00148         ; Update startup display string: "Target Drive: :X"
+5271  47        00149         LD      B, A            ; Save drive digit in B
+5272  3E3A      00150         LD      A, ':'
+5274  32675C    00151         LD      (MSG_DRV_SPEC), A
+5277  78        00152         LD      A, B
+5278  32685C    00153         LD      (MSG_DRV_SPEC + 1), A
+527B  3E0D      00154         LD      A, 0DH
+527D  32695C    00155         LD      (MSG_DRV_SPEC + 2), A
+                00156 
+                00157         ; Ensure only trailing spaces remain before 0DH
+5280  23        00158         INC     HL
+                00159 CHK_TRAIL_SP:
+5281  7E        00160         LD      A, (HL)
+5282  FE0D      00161         CP      0DH
+5284  2807      00162         JR      Z, CMD_OK
+5286  FE20      00163         CP      ' '
+5288  2005      00164         JR      NZ, CMD_ERR
+528A  23        00165         INC     HL
+528B  18F4      00166         JR      CHK_TRAIL_SP
+                00167 
+                00168 CMD_OK:
+528D  B7        00169         OR      A               ; Clear Carry = Valid
+528E  C9        00170         RET
+                00171 
+                00172 CMD_ERR:
+528F  37        00173         SCF                     ; Set Carry = Invalid syntax
+5290  C9        00174         RET
+                00175 
+                00176 ; ==============================================================================
+                00177 ; DETECT LIVE HEARTBEAT COUNTER ADDRESS (TIMER$)
+                00178 ; Probes Model III LDOS 5.x TIMER$ (4288H @ 30 Hz) or ROM heartbeat (4040H).
+                00179 ; If not incrementing, falls back to calibrated 2.03 MHz software loop.
+                00180 ; ==============================================================================
+                00181 DETECT_TIMER_PTR:
+5291  118842    00182         LD      DE, 4288H       ; Model III LDOS 5.x TIMER$ (30 Hz heartbeat)
+5294  CDB052    00183         CALL    TEST_TICK_ADDR
+5297  280D      00184         JR      Z, TIMER_FOUND
+                00185 
+5299  114040    00186         LD      DE, 4040H       ; Model III ROM 30 Hz heartbeat fallback
+529C  CDB052    00187         CALL    TEST_TICK_ADDR
+529F  2805      00188         JR      Z, TIMER_FOUND
+                00189 
+                00190         ; Fallback if no hardware tick detected
+52A1  AF        00191         XOR     A
+52A2  32005E    00192         LD      (TIMER_VALID), A
+52A5  C9        00193         RET
+                00194 
+                00195 TIMER_FOUND:
+52A6  ED53FE5D  00196         LD      (TIMER_ADDR), DE
+52AA  3E01      00197         LD      A, 1
+52AC  32005E    00198         LD      (TIMER_VALID), A
+52AF  C9        00199         RET
+                00200 
+                00201 ; --- Test if byte at (DE) increments within ~80ms (Returns Z=1 if ticking) ---
+                00202 TEST_TICK_ADDR:
+52B0  1A        00203         LD      A, (DE)
+52B1  4F        00204         LD      C, A
+52B2  21E02E    00205         LD      HL, 12000       ; Scaled for Model III 2.03 MHz Z80
+                00206 TEST_TICK_LP:
+52B5  1A        00207         LD      A, (DE)
+52B6  B9        00208         CP      C
+52B7  2008      00209         JR      NZ, TICK_ACTIVE
+52B9  2B        00210         DEC     HL
+52BA  7C        00211         LD      A, H
+52BB  B5        00212         OR      L
+52BC  20F7      00213         JR      NZ, TEST_TICK_LP
+52BE  F601      00214         OR      1               ; Z = 0 (Not ticking)
+52C0  C9        00215         RET
+                00216 TICK_ACTIVE:
+52C1  AF        00217         XOR     A               ; Z = 1 (Live tick confirmed)
+52C2  C9        00218         RET
+                00219 
+                00220 ; ==============================================================================
+                00221 ; MAIN SERVER LOOP
+                00222 ; ==============================================================================
+                00223 MAIN_LOOP:
+                00224         ; 1. Poll keyboard for BREAK (01H / 80H)
+52C3  CD2B00    00225         CALL    DOS_KBD
+52C6  280A      00226         JR      Z, POLL_NETWORK
+52C8  FE01      00227         CP      01H             ; Model III BREAK key
+52CA  CA815A    00228         JP      Z, EXIT_SERVER
+52CD  FE80      00229         CP      80H             ; Alternate BREAK code
+52CF  CA815A    00230         JP      Z, EXIT_SERVER
+                00231 
+                00232 POLL_NETWORK:
+                00233         ; 2. Poll SLIP interface (~3.0s timeout when active, ~0.4s when idle)
+52D2  CDFE5A    00234         CALL    SLIP_RECV
+52D5  3042      00235         JR      NC, GOT_PACKET
+                00236 
+                00237         ; --- Handle Timeout if a TFTP Transfer is Active ---
+52D7  3A015E    00238         LD      A, (SRV_STATE)
+52DA  B7        00239         OR      A
+52DB  28E6      00240         JR      Z, MAIN_LOOP    ; Idle -> keep polling
+                00241 
+                00242         ; Increment retry counter; abort transfer after 8 consecutive timeouts
+52DD  21025E    00243         LD      HL, RETRY_CNT
+52E0  34        00244         INC     (HL)
+52E1  7E        00245         LD      A, (HL)
+52E2  FE08      00246         CP      8
+52E4  3811      00247         JR      C, DO_RETRANSMIT
+                00248 
+                00249         ; Transfer timed out: close file and return to IDLE
+52E6  CD715A    00250         CALL    ABORT_TRANSFER
+52E9  21BA5C    00251         LD      HL, MSG_CRLF
+52EC  CD6744    00252         CALL    DOS_DSPLY
+52EF  21645D    00253         LD      HL, MSG_TIMEOUT
+52F2  CD6744    00254         CALL    DOS_DSPLY
+52F5  18CC      00255         JR      MAIN_LOOP
+                00256 
+                00257 DO_RETRANSMIT:
+                00258         ; Print 'R' on console to show retransmission attempt
+52F7  21D25C    00259         LD      HL, MSG_RETRY
+52FA  CD6744    00260         CALL    DOS_DSPLY
+                00261 
+52FD  3A015E    00262         LD      A, (SRV_STATE)
+5300  FE01      00263         CP      STATE_RRQ
+5302  2809      00264         JR      Z, RETX_RRQ_DATA
+                00265 
+                00266         ; STATE_WRQ: Retransmit ACK for LAST_ACK_BLK
+5304  ED5B115E  00267         LD      DE, (LAST_ACK_BLK)
+5308  CDD156    00268         CALL    SEND_TFTP_ACK
+530B  18B6      00269         JR      MAIN_LOOP
+                00270 
+                00271 RETX_RRQ_DATA:
+                00272         ; STATE_RRQ: Retransmit cached DATA block in TX_BUF
+530D  ED4B135E  00273         LD      BC, (LAST_TX_LEN)
+5311  21875F    00274         LD      HL, TX_BUF
+5314  CDCA5A    00275         CALL    SLIP_SEND
+5317  18AA      00276         JR      MAIN_LOOP
+                00277 
+                00278 ; ==============================================================================
+                00279 ; INCOMING IPv4 PACKET DISPATCHER
+                00280 ; ==============================================================================
+                00281 GOT_PACKET:
+                00282         ; Minimum IPv4 header is 20 bytes
+5319  78        00283         LD      A, B
+531A  B7        00284         OR      A
+531B  2005      00285         JR      NZ, CHK_IP_VER
+531D  79        00286         LD      A, C
+531E  FE14      00287         CP      20
+5320  38A1      00288         JR      C, MAIN_LOOP
+                00289 
+                00290 CHK_IP_VER:
+                00291         ; Verify IPv4 Version == 4
+5322  3ADF61    00292         LD      A, (RX_BUF + 0)
+5325  E6F0      00293         AND     0F0H
+5327  FE40      00294         CP      40H
+5329  2098      00295         JR      NZ, MAIN_LOOP
+                00296 
+                00297         ; Verify Destination IP matches OUR_IP (192.168.7.1) or subnet broadcast
+532B  CD415A    00298         CALL    CHECK_DEST_IP
+532E  2093      00299         JR      NZ, MAIN_LOOP
+                00300 
+                00301         ; Calculate IP Header Length (IHL * 4) -> store in (IP_HDR_LEN)
+5330  3ADF61    00302         LD      A, (RX_BUF + 0)
+5333  E60F      00303         AND     0FH
+5335  87        00304         ADD     A, A
+5336  87        00305         ADD     A, A
+5337  32045E    00306         LD      (IP_HDR_LEN), A
+                00307 
+                00308         ; Dispatch by IPv4 Protocol
+533A  3AE861    00309         LD      A, (RX_BUF + 9)
+533D  FE01      00310         CP      IP_PROTO_ICMP
+533F  2006      00311         JR      NZ, CHK_UDP_PKT
+                00312 
+5341  CD7758    00313         CALL    HANDLE_ICMP     ; Always respond to ICMP Echo Requests
+5344  C3C352    00314         JP      MAIN_LOOP
+                00315 
+                00316 CHK_UDP_PKT:
+5347  FE11      00317         CP      IP_PROTO_UDP
+5349  C2C352    00318         JP      NZ, MAIN_LOOP
+                00319 
+                00320         ; Point IX to start of UDP Header (RX_BUF + IP_HDR_LEN)
+534C  3A045E    00321         LD      A, (IP_HDR_LEN)
+534F  5F        00322         LD      E, A
+5350  1600      00323         LD      D, 0
+5352  DD21DF61  00324         LD      IX, RX_BUF
+5356  DD19      00325         ADD     IX, DE
+                00326 
+                00327         ; Verify IPv4 Header & RFC 768 UDP Checksums (logs 'C' & drops if bad)
+5358  CDF357    00328         CALL    VERIFY_RX_CSUMS
+535B  C2C352    00329         JP      NZ, MAIN_LOOP
+                00330 
+                00331         ; Check UDP Destination Port (Big-Endian at IX+2..IX+3)
+535E  DD5602    00332         LD      D, (IX+2)
+5361  DD5E03    00333         LD      E, (IX+3)     ; DE = Destination UDP Port
+                00334 
+                00335         ; Is Destination Port == 69?
+5364  7A        00336         LD      A, D
+5365  B7        00337         OR      A
+5366  C2C352    00338         JP      NZ, MAIN_LOOP
+5369  7B        00339         LD      A, E
+536A  FE45      00340         CP      TFTP_SERVER_PORT
+536C  C2C352    00341         JP      NZ, MAIN_LOOP
+                00342 
+                00343         ; Check TFTP Opcode (IX+8..IX+9)
+536F  DD7E08    00344         LD      A, (IX+8)
+5372  B7        00345         OR      A
+5373  C2F056    00346         JP      NZ, SEND_ERR_ILLOP
+5376  DD7E09    00347         LD      A, (IX+9)
+5379  FE01      00348         CP      TFTP_RRQ
+537B  CAB553    00349         JP      Z, HANDLE_NEW_REQ
+537E  FE02      00350         CP      TFTP_WRQ
+5380  CAB553    00351         JP      Z, HANDLE_NEW_REQ
+                00352 
+                00353         ; Otherwise packet is DATA (3), ACK (4), or ERR (5) for an active transfer
+5383  3A015E    00354         LD      A, (SRV_STATE)
+5386  B7        00355         OR      A
+5387  CAC352    00356         JP      Z, MAIN_LOOP    ; No active transfer -> ignore
+                00357 
+                00358         ; Verify Source IP matches CLIENT_IP
+538A  21EB61    00359         LD      HL, RX_BUF + 12
+538D  11095E    00360         LD      DE, CLIENT_IP
+5390  CDB85B    00361         CALL    CMP_4BYTES
+5393  C2C352    00362         JP      NZ, MAIN_LOOP
+                00363 
+                00364         ; Verify Source UDP Port matches CLIENT_TID
+5396  DD5600    00365         LD      D, (IX+0)
+5399  DD5E01    00366         LD      E, (IX+1)
+539C  2A0D5E    00367         LD      HL, (CLIENT_TID)
+539F  B7        00368         OR      A
+53A0  ED52      00369         SBC     HL, DE
+53A2  C2C352    00370         JP      NZ, MAIN_LOOP
+                00371 
+                00372         ; Route to active RRQ or WRQ handler (IX points to UDP header)
+53A5  3A015E    00373         LD      A, (SRV_STATE)
+53A8  FE01      00374         CP      STATE_RRQ
+53AA  CABD54    00375         JP      Z, HANDLE_RRQ_PKT
+53AD  FE02      00376         CP      STATE_WRQ
+53AF  CA1E55    00377         JP      Z, HANDLE_WRQ_PKT
+53B2  C3C352    00378         JP      MAIN_LOOP
+                00379 
+                00380 ; ==============================================================================
+                00381 ; NEW TFTP REQUEST HANDLER ON PORT 69 (RRQ OR WRQ)
+                00382 ; IX points to start of UDP header
+                00383 ; ==============================================================================
+                00384 HANDLE_NEW_REQ:
+                00385         ; Check if a transfer is already active
+53B5  3A015E    00386         LD      A, (SRV_STATE)
+53B8  B7        00387         OR      A
+53B9  2829      00388         JR      Z, ACCEPT_NEW_REQ
+                00389 
+                00390         ; Deduplicate repeated RRQ/WRQ from the same client IP & UDP Source Port
+53BB  21EB61    00391         LD      HL, RX_BUF + 12
+53BE  11095E    00392         LD      DE, CLIENT_IP
+53C1  CDB85B    00393         CALL    CMP_4BYTES
+53C4  201B      00394         JR      NZ, ABORT_AND_ACCEPT
+                00395 
+53C6  DD5600    00396         LD      D, (IX+0)
+53C9  DD5E01    00397         LD      E, (IX+1)
+53CC  2A0D5E    00398         LD      HL, (CLIENT_TID)
+53CF  B7        00399         OR      A
+53D0  ED52      00400         SBC     HL, DE
+53D2  200D      00401         JR      NZ, ABORT_AND_ACCEPT
+                00402 
+53D4  DD7E09    00403         LD      A, (IX+9)
+53D7  47        00404         LD      B, A
+53D8  3A015E    00405         LD      A, (SRV_STATE)
+53DB  B8        00406         CP      B
+53DC  2003      00407         JR      NZ, ABORT_AND_ACCEPT
+                00408 
+                00409         ; Duplicate initial request while floppy was spinning up -> ignore
+53DE  C3C352    00410         JP      MAIN_LOOP
+                00411 
+                00412 ABORT_AND_ACCEPT:
+53E1  CD715A    00413         CALL    ABORT_TRANSFER
+                00414 
+                00415 ACCEPT_NEW_REQ:
+                00416         ; Capture Client IP (RX_BUF + 12..15)
+53E4  21EB61    00417         LD      HL, RX_BUF + 12
+53E7  11095E    00418         LD      DE, CLIENT_IP
+53EA  010400    00419         LD      BC, 4
+53ED  EDB0      00420         LDIR
+                00421 
+                00422         ; Capture Client UDP Source Port (CLIENT_TID, big-endian -> little-endian)
+53EF  DD7E00    00423         LD      A, (IX+0)
+53F2  320E5E    00424         LD      (CLIENT_TID + 1), A
+53F5  DD7E01    00425         LD      A, (IX+1)
+53F8  320D5E    00426         LD      (CLIENT_TID), A
+                00427 
+                00428         ; Reset byte, block, UART error, and checksum error counters
+53FB  210000    00429         LD      HL, 0
+53FE  221B5E    00430         LD      (TOTAL_BYTES), HL
+5401  221D5E    00431         LD      (TOTAL_BYTES + 2), HL
+5404  22175E    00432         LD      (BLK_COUNT), HL
+5407  AF        00433         XOR     A
+5408  32195E    00434         LD      (URX_ERR), A
+540B  321A5E    00435         LD      (RX_CSUM_ERR), A
+                00436 
+                00437         ; Dispatch RRQ vs WRQ
+540E  DD7E09    00438         LD      A, (IX+9)
+5411  FE01      00439         CP      TFTP_RRQ
+5413  2808      00440         JR      Z, START_RRQ
+5415  FE02      00441         CP      TFTP_WRQ
+5417  CA6A54    00442         JP      Z, START_WRQ
+541A  C3F056    00443         JP      SEND_ERR_ILLOP
+                00444 
+                00445 ; ------------------------------------------------------------------------------
+                00446 ; START_RRQ: Client wants to READ (download) a file from TRS-80 disk
+                00447 ; ------------------------------------------------------------------------------
+                00448 START_RRQ:
+541D  CD4656    00449         CALL    PARSE_TFTP_FILENAME
+5420  DAE256    00450         JP      C, SEND_ERR_NOTFOUND
+                00451 
+                00452         ; Print "[GET] <CLIENT_IP> -> <FILENAME[:DRV]> "
+5423  21BB5C    00453         LD      HL, MSG_RRQ_TAG
+5426  CD6744    00454         CALL    DOS_DSPLY
+5429  21095E    00455         LD      HL, CLIENT_IP
+542C  CDBA59    00456         CALL    PRINT_IP
+542F  21CB5C    00457         LD      HL, MSG_ARROW
+5432  CD6744    00458        CALL    DOS_DSPLY
+5435  21475E    00459         LD      HL, DOS_FN_DISP
+5438  CD6744    00460         CALL    DOS_DSPLY
+                00461 
+                00462         ; Open existing file on LDOS disk via @OPEN
+543B  11675E    00463         LD      DE, FCB
+543E  21875E    00464         LD      HL, FCB_BUF
+5441  0600      00465         LD      B, 0            ; LRL = 256 (byte-stream mode)
+5443  CD2444    00466         CALL    DOS_OPEN
+5446  C26154    00467         JP      NZ, RRQ_OPEN_FAILED
+                00468 
+                00469         ; Initialize RRQ server state
+5449  3E01      00470         LD      A, STATE_RRQ
+544B  32015E    00471         LD      (SRV_STATE), A
+544E  AF        00472         XOR     A
+544F  32025E    00473         LD      (RETRY_CNT), A
+5452  32035E    00474         LD      (EOF_FLAG), A
+5455  210100    00475         LD      HL, 1
+5458  220F5E    00476         LD      (CUR_BLOCK), HL
+                00477 
+                00478         ; Read Block #1 from disk and transmit DATA packet from Port 69
+545B  CD0A56    00479         CALL    SEND_NEXT_DATA_BLK
+545E  C3C352    00480         JP      MAIN_LOOP
+                00481 
+                00482 RRQ_OPEN_FAILED:
+5461  21105D    00483         LD      HL, MSG_ERR_FNF
+5464  CD6744    00484         CALL    DOS_DSPLY
+5467  C3E256    00485         JP      SEND_ERR_NOTFOUND
+                00486 
+                00487 ; ------------------------------------------------------------------------------
+                00488 ; START_WRQ: Client wants to WRITE (upload) a file onto TRS-80 disk
+                00489 ; ------------------------------------------------------------------------------
+                00490 START_WRQ:
+546A  CD4656    00491         CALL    PARSE_TFTP_FILENAME
+546D  DAE956    00492         JP      C, SEND_ERR_ACCESS
+                00493 
+                00494         ; Print "[PUT] <CLIENT_IP> -> <FILENAME[:DRV]> "
+5470  21C35C    00495         LD      HL, MSG_WRQ_TAG
+5473  CD6744    00496         CALL    DOS_DSPLY
+5476  21095E    00497         LD      HL, CLIENT_IP
+5479  CDBA59    00498         CALL    PRINT_IP
+547C  21CB5C    00499         LD      HL, MSG_ARROW
+547F  CD6744    00500         CALL    DOS_DSPLY
+5482  21475E    00501         LD      HL, DOS_FN_DISP
+5485  CD6744    00502         CALL    DOS_DSPLY
+                00503 
+                00504         ; Create/Overwrite file on LDOS disk via @INIT
+5488  11675E    00505         LD      DE, FCB
+548B  21875E    00506         LD      HL, FCB_BUF
+548E  0600      00507         LD      B, 0            ; LRL = 256 (byte-stream mode)
+5490  CD2044    00508         CALL    DOS_INIT
+5493  C2B454    00509         JP      NZ, WRQ_INIT_FAILED
+                00510 
+                00511         ; Initialize WRQ server state
+5496  3E02      00512         LD      A, STATE_WRQ
+5498  32015E    00513         LD      (SRV_STATE), A
+549B  AF        00514         XOR     A
+549C  32025E    00515         LD      (RETRY_CNT), A
+549F  210100    00516         LD      HL, 1
+54A2  220F5E    00517         LD      (CUR_BLOCK), HL
+54A5  210000    00518         LD      HL, 0
+54A8  22115E    00519         LD      (LAST_ACK_BLK), HL
+                00520 
+                00521         ; Send ACK Block #0 from Port 69 to tell client to start sending Block #1
+54AB  110000    00522         LD      DE, 0
+54AE  CDD156    00523         CALL    SEND_TFTP_ACK
+54B1  C3C352    00524         JP      MAIN_LOOP
+                00525 
+                00526 WRQ_INIT_FAILED:
+54B4  21265D    00527         LD      HL, MSG_ERR_ACC
+54B7  CD6744    00528         CALL    DOS_DSPLY
+54BA  C3E956    00529         JP      SEND_ERR_ACCESS
+                00530 
+                00531 ; ==============================================================================
+                00532 ; ACTIVE RRQ HANDLER (EXPECTING TFTP ACK FROM CLIENT ON PORT 69)
+                00533 ; IX points to UDP Header
+                00534 ; ==============================================================================
+                00535 HANDLE_RRQ_PKT:
+54BD  DD7E09    00536         LD      A, (IX+9)
+54C0  FE05      00537         CP      TFTP_ERR
+54C2  2848      00538         JR      Z, RRQ_ABORT
+54C4  FE04      00539         CP      TFTP_ACK
+54C6  C2C352    00540         JP      NZ, MAIN_LOOP
+                00541 
+                00542         ; Extract ACK Block Number (Big-Endian at IX+10..IX+11)
+54C9  DD560A    00543         LD      D, (IX+10)
+54CC  DD5E0B    00544         LD      E, (IX+11)
+54CF  2A0F5E    00545         LD      HL, (CUR_BLOCK)
+54D2  B7        00546         OR      A
+54D3  ED52      00547         SBC     HL, DE
+54D5  C2C352    00548         JP      NZ, MAIN_LOOP   ; Ignore duplicate/out-of-order ACK
+                00549 
+                00550         ; Reset retry counter and increment confirmed block count
+54D8  AF        00551         XOR     A
+54D9  32025E    00552         LD      (RETRY_CNT), A
+54DC  2A175E    00553         LD      HL, (BLK_COUNT)
+54DF  23        00554         INC     HL
+54E0  22175E    00555         LD      (BLK_COUNT), HL
+                00556 
+                00557         ; Print progress dot '.'
+54E3  21D05C    00558         LD      HL, MSG_DOT
+54E6  CD6744    00559         CALL    DOS_DSPLY
+                00560 
+                00561         ; Check if the packet just ACKed was the final block (< 512 bytes)
+54E9  3A035E    00562         LD      A, (EOF_FLAG)
+54EC  B7        00563         OR      A
+54ED  200D      00564         JR      NZ, RRQ_COMPLETE
+                00565 
+                00566         ; Advance to next block and transmit
+54EF  2A0F5E    00567         LD      HL, (CUR_BLOCK)
+54F2  23        00568         INC     HL
+54F3  220F5E    00569         LD      (CUR_BLOCK), HL
+54F6  CD0A56    00570         CALL    SEND_NEXT_DATA_BLK
+54F9  C3C352    00571         JP      MAIN_LOOP
+                00572 
+                00573 RRQ_COMPLETE:
+54FC  11675E    00574         LD      DE, FCB
+54FF  CD2844    00575         CALL    DOS_CLOSE
+5502  AF        00576         XOR     A
+5503  32015E    00577         LD      (SRV_STATE), A
+5506  CD1959    00578         CALL    PRINT_TRANSFER_SUMMARY
+5509  C3C352    00579         JP      MAIN_LOOP
+                00580 
+                00581 RRQ_ABORT:
+550C  CD715A    00582         CALL    ABORT_TRANSFER
+550F  21BA5C    00583         LD      HL, MSG_CRLF
+5512  CD6744    00584         CALL    DOS_DSPLY
+5515  218C5D    00585         LD      HL, MSG_CLI_ERR
+5518  CD6744    00586         CALL    DOS_DSPLY
+551B  C3C352    00587         JP      MAIN_LOOP
+                00588 
+                00589 ; ==============================================================================
+                00590 ; ACTIVE WRQ HANDLER (EXPECTING TFTP DATA FROM CLIENT ON PORT 69)
+                00591 ; IX points to UDP Header
+                00592 ; ==============================================================================
+                00593 HANDLE_WRQ_PKT:
+551E  DD7E09    00594         LD      A, (IX+9)
+5521  FE05      00595         CP      TFTP_ERR
+5523  CAF855    00596         JP      Z, WRQ_ABORT
+5526  FE03      00597         CP      TFTP_DATA
+5528  C2C352    00598         JP      NZ, MAIN_LOOP
+                00599 
+                00600         ; Extract DATA Block Number (Big-Endian at IX+10..IX+11)
+552B  DD560A    00601         LD      D, (IX+10)
+552E  DD5E0B    00602         LD      E, (IX+11)
+                00603 
+                00604         ; Check if it's a duplicate of LAST_ACK_BLK -> re-ACK it
+5531  2A115E    00605         LD      HL, (LAST_ACK_BLK)
+5534  B7        00606         OR      A
+5535  ED52      00607         SBC     HL, DE
+5537  2010      00608         JR      NZ, CHK_EXPECTED_WRQ_BLK
+5539  21D25C    00609         LD      HL, MSG_RETRY
+553C  CD6744    00610         CALL    DOS_DSPLY
+553F  ED5B115E  00611         LD      DE, (LAST_ACK_BLK)
+5543  CDD156    00612         CALL    SEND_TFTP_ACK
+5546  C3C352    00613         JP      MAIN_LOOP
+                00614 
+                00615 CHK_EXPECTED_WRQ_BLK:
+                00616         ; Must match CUR_BLOCK
+5549  2A0F5E    00617         LD      HL, (CUR_BLOCK)
+554C  B7        00618         OR      A
+554D  ED52      00619         SBC     HL, DE
+554F  C2C352    00620         JP      NZ, MAIN_LOOP
+                00621 
+                00622         ; Calculate Data Payload Length = UDP_Len (IX+4..IX+5) - 12 (8B UDP + 4B TFTP)
+5552  DD4604    00623         LD      B, (IX+4)
+5555  DD4E05    00624         LD      C, (IX+5)
+5558  79        00625         LD      A, C
+5559  D60C      00626         SUB     12
+555B  4F        00627         LD      C, A
+555C  78        00628         LD      A, B
+555D  DE00      00629         SBC     A, 0
+555F  47        00630         LD      B, A            ; BC = Payload byte count
+                00631 
+                00632         ; Add BC to 32-bit TOTAL_BYTES counter
+5560  CD315A    00633         CALL    ADD_TOTAL_BYTES
+                00634 
+                00635         ; Write BC bytes to disk via @PUT (byte in C, FCB in DE)
+5563  78        00636         LD      A, B
+5564  B1        00637         OR      C
+5565  2818      00638         JR      Z, WRQ_BLOCK_WRITTEN
+                00639 
+5567  C5        00640         PUSH    BC              ; Save original payload byte count (0..512) for final-block check
+                00641 
+                00642         ; HL = IX + 12 (Start of TFTP data payload inside RX_BUF)
+5568  DDE5      00643         PUSH    IX
+556A  E1        00644         POP     HL
+556B  110C00    00645         LD      DE, 12
+556E  19        00646         ADD     HL, DE
+                00647 
+                00648 WRQ_DISK_LP:
+556F  7E        00649         LD      A, (HL)         ; @PUT expects byte to write in A
+5570  11675E    00650         LD      DE, FCB         ; @PUT expects FCB pointer in DE
+5573  CD1B00    00651         CALL    DOS_PUT
+5576  2065      00652         JR      NZ, WRQ_DISK_FULL
+5578  23        00653         INC     HL
+5579  0B        00654         DEC     BC
+557A  78        00655         LD      A, B
+557B  B1        00656         OR      C
+557C  20F1      00657         JR      NZ, WRQ_DISK_LP
+557E  C1        00658         POP     BC              ; Restore original payload byte count (0..512)
+                00659 
+                00660 WRQ_BLOCK_WRITTEN:
+                00661         ; Check if final packet (< 512 bytes) -> close file BEFORE sending final ACK
+557F  210002    00662         LD      HL, 512
+5582  B7        00663         OR      A
+5583  ED42      00664         SBC     HL, BC
+5585  202A      00665         JR      NZ, WRQ_FINAL_BLOCK
+                00666 
+                00667         ; Full 512B block: Save ACK block number & update state BEFORE sending ACK
+5587  ED5B0F5E  00668         LD      DE, (CUR_BLOCK)
+558B  ED53115E  00669         LD      (LAST_ACK_BLK), DE
+                00670 
+                00671         ; Reset retry counter and increment confirmed block count
+558F  AF        00672         XOR     A
+5590  32025E    00673         LD      (RETRY_CNT), A
+5593  2A175E    00674         LD      HL, (BLK_COUNT)
+5596  23        00675         INC     HL
+5597  22175E    00676         LD      (BLK_COUNT), HL
+                00677 
+                00678         ; Print progress dot '.' BEFORE sending ACK so LS-DOS video finishes first
+559A  21D05C    00679         LD      HL, MSG_DOT
+559D  CD6744    00680         CALL    DOS_DSPLY
+                00681 
+                00682         ; Advance expected block number
+55A0  2A0F5E    00683         LD      HL, (CUR_BLOCK)
+55A3  23        00684         INC     HL
+55A4  220F5E    00685         LD      (CUR_BLOCK), HL
+                00686 
+                00687         ; Now send ACK for LAST_ACK_BLK so client starts sending next block
+55A7  ED5B115E  00688         LD      DE, (LAST_ACK_BLK)
+55AB  CDD156    00689         CALL    SEND_TFTP_ACK
+55AE  C3C352    00690         JP      MAIN_LOOP
+                00691 
+                00692 WRQ_FINAL_BLOCK:
+                00693         ; Close disk file first so final @CLOSE sector flush completes safely
+55B1  11675E    00694         LD      DE, FCB
+55B4  CD2844    00695         CALL    DOS_CLOSE
+                00696 
+                00697         ; Save ACK block number & update state BEFORE sending ACK
+55B7  ED5B0F5E  00698         LD      DE, (CUR_BLOCK)
+55BB  ED53115E  00699         LD      (LAST_ACK_BLK), DE
+                00700 
+                00701         ; Increment confirmed block count
+55BF  2A175E    00702         LD      HL, (BLK_COUNT)
+55C2  23        00703         INC     HL
+55C3  22175E    00704         LD      (BLK_COUNT), HL
+                00705 
+                00706         ; Print progress dot '.' BEFORE sending ACK so LDOS video finishes first
+55C6  21D05C    00707         LD      HL, MSG_DOT
+55C9  CD6744    00708         CALL    DOS_DSPLY
+                00709 
+                00710         ; Send final ACK
+55CC  ED5B115E  00711         LD      DE, (LAST_ACK_BLK)
+55D0  CDD156    00712         CALL    SEND_TFTP_ACK
+                00713 
+55D3  AF        00714         XOR     A
+55D4  32015E    00715         LD      (SRV_STATE), A
+55D7  CD1959    00716         CALL    PRINT_TRANSFER_SUMMARY
+55DA  C3C352    00717         JP      MAIN_LOOP
+                00718 
+                00719 WRQ_DISK_FULL:
+55DD  C1        00720         POP     BC              ; Clean outer PUSH BC (original payload length)
+55DE  CD715A    00721         CALL    ABORT_TRANSFER
+55E1  21BA5C    00722         LD      HL, MSG_CRLF
+55E4  CD6744    00723         CALL    DOS_DSPLY
+55E7  21455D    00724         LD      HL, MSG_ERR_DISK
+55EA  CD6744    00725         CALL    DOS_DSPLY
+55ED  0603      00726         LD      B, 3            ; TFTP Error Code 3: Disk full or allocation exceeded
+55EF  21DB5D    00727         LD      HL, ERR_STR_DISK
+55F2  CDF556    00728         CALL    SEND_TFTP_ERROR
+55F5  C3C352    00729         JP      MAIN_LOOP
+                00730 
+                00731 WRQ_ABORT:
+55F8  CD715A    00732         CALL    ABORT_TRANSFER
+55FB  21BA5C    00733         LD      HL, MSG_CRLF
+55FE  CD6744    00734         CALL    DOS_DSPLY
+5601  218C5D    00735         LD      HL, MSG_CLI_ERR
+5604  CD6744    00736         CALL    DOS_DSPLY
+5607  C3C352    00737         JP      MAIN_LOOP
+                00738 
+                00739 ; ==============================================================================
+                00740 ; READ NEXT 512-BYTE BLOCK FROM DISK & SEND TFTP DATA PACKET
+                00741 ; ==============================================================================
+                00742 SEND_NEXT_DATA_BLK:
+                00743         ; Build TFTP DATA Header at TX_BUF + 28
+560A  21A35F    00744         LD      HL, TX_BUF + 28
+560D  3600      00745         LD      (HL), 0
+560F  23        00746         INC     HL
+5610  3603      00747         LD      (HL), TFTP_DATA
+5612  23        00748         INC     HL
+5613  3A105E    00749         LD      A, (CUR_BLOCK + 1)
+5616  77        00750         LD      (HL), A         ; Block # High Byte
+5617  23        00751         INC     HL
+5618  3A0F5E    00752         LD      A, (CUR_BLOCK)
+561B  77        00753         LD      (HL), A         ; Block # Low Byte
+561C  23        00754         INC     HL              ; HL = TX_BUF + 32 (Data payload buffer)
+                00755 
+561D  010000    00756         LD      BC, 0           ; Total bytes read for this TFTP block (0..512)
+                00757 READ_BLK_LP:
+                00758         ; Check if we have read 512 bytes
+5620  78        00759         LD      A, B
+5621  FE02      00760         CP      2               ; BC == 512 (0x0200)?
+5623  2812      00761         JR      Z, BUILD_DATA_PKT
+                00762 
+5625  11675E    00763         LD      DE, FCB         ; @GET expects FCB pointer in DE
+5628  CD1300    00764         CALL    DOS_GET         ; Returns byte in A (Z=1 OK, Z=0 EOF/Err)
+562B  2005      00765         JR      NZ, READ_HIT_EOF
+562D  77        00766         LD      (HL), A         ; Store byte into TX_BUF
+562E  23        00767         INC     HL
+562F  03        00768         INC     BC
+5630  18EE      00769         JR      READ_BLK_LP
+                00770 
+                00771 READ_HIT_EOF:
+5632  3E01      00772         LD      A, 1
+5634  32035E    00773         LD      (EOF_FLAG), A   ; Mark EOF so ACK closes the file
+                00774 
+                00775 BUILD_DATA_PKT:
+                00776         ; Add BC bytes read to TOTAL_BYTES counter
+5637  CD315A    00777         CALL    ADD_TOTAL_BYTES
+                00778 
+                00779         ; TFTP Payload Length = 4 + BC
+563A  210400    00780         LD      HL, 4
+563D  09        00781         ADD     HL, BC          ; HL = TFTP payload length
+563E  CD1D57    00782         CALL    WRAP_AND_SEND_UDP
+5641  ED43135E  00783         LD      (LAST_TX_LEN), BC ; Save frame length for retransmission
+5645  C9        00784         RET
+                00785 
+                00786 ; ==============================================================================
+                00787 ; FILENAME PARSER: TRANSLATES CLIENT FILENAME (e.g. TEST.BIN) TO LDOS (TEST/BIN)
+                00788 ; AND APPLIES COMMAND-LINE TARGET_DRIVE (e.g. TEST/BIN:1) IF SPECIFIED.
+                00789 ; IX points to UDP Header (filename starts at IX+10)
+                00790 ; Returns Carry = 0 on valid FCB, Carry = 1 on invalid filename
+                00791 ; ==============================================================================
+                00792 PARSE_TFTP_FILENAME:
+5646  DDE5      00793         PUSH    IX
+5648  E1        00794         POP     HL
+5649  110A00    00795         LD      DE, 10
+564C  19        00796         ADD     HL, DE          ; HL = Start of null-terminated filename in RRQ/WRQ
+564D  11275E    00797         LD      DE, DOS_FN_BUF
+5650  0614      00798         LD      B, 20           ; Max base filename length (leaves room for :d)
+5652  AF        00799         XOR     A
+5653  32FD5D    00800         LD      (HAS_DRV_SPEC), A
+                00801 
+                00802 FN_TRANS_LP:
+5656  7E        00803         LD      A, (HL)
+5657  B7        00804         OR      A               ; End of null-terminated string?
+5658  2838      00805         JR      Z, FN_TRANS_END
+                00806 
+                00807         ; Strip directory paths if client sent '/' or ' ' before filename
+565A  FE2F      00808         CP      '/'
+565C  2819      00809         JR      Z, RESET_FN_PTR
+565E  FE20      00810         CP      ' '
+5660  2815      00811         JR      Z, RESET_FN_PTR
+                00812 
+                00813         ; Check if client explicitly included a ':' drive specifier
+5662  FE3A      00814         CP      ':'
+5664  2009      00815         JR      NZ, CHK_EXT_DOT
+5666  4F        00816         LD      C, A
+5667  3E01      00817         LD      A, 1
+5669  32FD5D    00818         LD      (HAS_DRV_SPEC), A
+566C  79        00819         LD      A, C
+566D  1814      00820         JR      STORE_FN_CHAR
+                00821 
+                00822 CHK_EXT_DOT:
+                00823         ; Translate '.' extension separator to LDOS '/'
+566F  FE2E      00824         CP      '.'
+5671  2010      00825         JR      NZ, STORE_FN_CHAR
+5673  3E2F      00826         LD      A, '/'
+5675  180C      00827         JR      STORE_FN_CHAR
+                00828 
+                00829 RESET_FN_PTR:
+5677  11275E    00830         LD      DE, DOS_FN_BUF
+567A  0614      00831         LD      B, 20
+567C  AF        00832         XOR     A
+567D  32FD5D    00833         LD      (HAS_DRV_SPEC), A
+5680  23        00834         INC     HL
+5681  18D3      00835         JR      FN_TRANS_LP
+                00836 
+                00837 STORE_FN_CHAR:
+                00838         ; Convert lowercase a-z to uppercase A-Z
+5683  FE61      00839         CP      'a'
+5685  3806      00840         JR      C, NO_UPCASE
+5687  FE7B      00841         CP      'z' + 1
+5689  3002      00842         JR      NC, NO_UPCASE
+568B  E65F      00843         AND     5FH
+                00844 NO_UPCASE:
+568D  12        00845         LD      (DE), A
+568E  13        00846         INC     DE
+568F  23        00847         INC     HL
+5690  10C4      00848         DJNZ    FN_TRANS_LP
+                00849 
+                00850 FN_TRANS_END:
+                00851         ; Append ':d' if TARGET_DRIVE was specified on command line AND
+                00852         ; the client didn't already supply an explicit ':d' suffix
+5692  3AFC5D    00853         LD      A, (TARGET_DRIVE)
+5695  FEFF      00854         CP      0FFH            ; 0FFH = default DOS drive
+5697  280F      00855         JR      Z, TERMINATE_DOS_FN
+                00856 
+5699  3AFD5D    00857         LD      A, (HAS_DRV_SPEC)
+569C  B7        00858         OR      A
+569D  2009      00859         JR      NZ, TERMINATE_DOS_FN
+                00860 
+569F  3E3A      00861         LD      A, ':'
+56A1  12        00862         LD      (DE), A
+56A2  13        00863         INC     DE
+56A3  3AFC5D    00864         LD      A, (TARGET_DRIVE)
+56A6  12        00865         LD      (DE), A
+56A7  13        00866         INC     DE
+                00867 
+                00868 TERMINATE_DOS_FN:
+                00869         ; Terminate DOS_FN_BUF with 0DH (for @FSPEC)
+56A8  3E0D      00870         LD      A, 0DH
+56AA  12        00871         LD      (DE), A
+                00872 
+                00873         ; Copy to display buffer terminated by 03H (no CR/LF) so dots follow inline
+56AB  21275E    00874         LD      HL, DOS_FN_BUF
+56AE  11475E    00875         LD      DE, DOS_FN_DISP
+                00876 COPY_DISP_LP:
+56B1  7E        00877         LD      A, (HL)
+56B2  FE0D      00878         CP      0DH
+56B4  2805      00879         JR      Z, COPY_DISP_DONE
+56B6  12        00880         LD      (DE), A
+56B7  23        00881         INC     HL
+56B8  13        00882         INC     DE
+56B9  18F6      00883         JR      COPY_DISP_LP
+                00884 COPY_DISP_DONE:
+56BB  3E20      00885         LD      A, ' '
+56BD  12        00886         LD      (DE), A
+56BE  13        00887         INC     DE
+56BF  3E03      00888         LD      A, 03H          ; 03H = End of @DSPLY string without newline
+56C1  12        00889         LD      (DE), A
+                00890 
+                00891         ; Parse into 32-byte File Control Block via @FSPEC
+56C2  21275E    00892         LD      HL, DOS_FN_BUF
+56C5  11675E    00893         LD      DE, FCB
+56C8  CD1C44    00894         CALL    DOS_FSPEC
+56CB  2002      00895         JR      NZ, FN_PARSE_ERR
+56CD  B7        00896         OR      A               ; Clear Carry = Success
+56CE  C9        00897         RET
+                00898 
+                00899 FN_PARSE_ERR:
+56CF  37        00900         SCF                     ; Set Carry = Error
+56D0  C9        00901         RET
+                00902 
+                00903 ; ==============================================================================
+                00904 ; TFTP PACKET SENDERS (ACK & ERROR)
+                00905 ; ==============================================================================
+                00906 SEND_TFTP_ACK:
+56D1  21A35F    00907         LD      HL, TX_BUF + 28
+56D4  3600      00908         LD      (HL), 0
+56D6  23        00909         INC     HL
+56D7  3604      00910         LD      (HL), TFTP_ACK
+56D9  23        00911         INC     HL
+56DA  72        00912         LD      (HL), D         ; Block # High Byte
+56DB  23        00913         INC     HL
+56DC  73        00914         LD      (HL), E         ; Block # Low Byte
+56DD  210400    00915         LD      HL, 4
+56E0  183B      00916         JR      WRAP_AND_SEND_UDP
+                00917 
+                00918 SEND_ERR_NOTFOUND:
+56E2  0601      00919         LD      B, 1            ; Error 1: File not found
+56E4  21BB5D    00920         LD      HL, ERR_STR_FNF
+56E7  180C      00921         JR      SEND_TFTP_ERROR
+                00922 
+                00923 SEND_ERR_ACCESS:
+56E9  0602      00924         LD      B, 2            ; Error 2: Access violation / cannot create
+56EB  21CA5D    00925         LD      HL, ERR_STR_ACC
+56EE  1805      00926         JR      SEND_TFTP_ERROR
+                00927 
+                00928 SEND_ERR_ILLOP:
+56F0  0604      00929         LD      B, 4            ; Error 4: Illegal TFTP operation
+56F2  21E55D    00930         LD      HL, ERR_STR_ILL
+                00931 
+                00932 SEND_TFTP_ERROR:
+56F5  11A35F    00933         LD      DE, TX_BUF + 28
+56F8  AF        00934         XOR     A
+56F9  12        00935         LD      (DE), A
+56FA  13        00936         INC     DE
+56FB  3E05      00937         LD      A, TFTP_ERR
+56FD  12        00938         LD      (DE), A
+56FE  13        00939         INC     DE
+56FF  AF        00940         XOR     A
+5700  12        00941         LD      (DE), A
+5701  13        00942         INC     DE
+5702  78        00943         LD      A, B            ; TFTP Error Code
+5703  12        00944         LD      (DE), A
+5704  13        00945         INC     DE
+                00946 
+                00947 ERR_STR_LP:
+5705  7E        00948         LD      A, (HL)
+5706  12        00949         LD      (DE), A
+5707  23        00950         INC     HL
+5708  13        00951         INC     DE
+5709  B7        00952         OR      A
+570A  20F9      00953         JR      NZ, ERR_STR_LP
+                00954 
+                00955         ; Calculate TFTP Error payload length = DE - (TX_BUF + 28)
+570C  EB        00956         EX      DE, HL
+570D  11A35F    00957         LD      DE, TX_BUF + 28
+5710  B7        00958         OR      A
+5711  ED52      00959         SBC     HL, DE
+5713  CD1D57    00960         CALL    WRAP_AND_SEND_UDP
+5716  AF        00961         XOR     A
+5717  32015E    00962         LD      (SRV_STATE), A
+571A  C3C352    00963         JP      MAIN_LOOP
+                00964 
+                00965 ; ==============================================================================
+                00966 ; UDP & IPv4 ENCAPSULATION (HL = TFTP Payload Length)
+                00967 ; Always sends from UDP Source Port 69 (TFTP_SERVER_PORT)
+                00968 ; Computes full UDP pseudo-header checksum + IPv4 header checksum
+                00969 ; Returns total IP packet length in BC
+                00970 ; ==============================================================================
+                00971 WRAP_AND_SEND_UDP:
+                00972         ; 1. Build 8-byte UDP Header at TX_BUF + 20
+571D  010800    00973         LD      BC, 8
+5720  09        00974         ADD     HL, BC          ; HL = UDP Length (8 + TFTP Payload)
+5721  22155E    00975         LD      (UDP_LEN_TMP), HL
+                00976 
+                00977         ; Source Port = 69 (Big-Endian: 0x00, 0x45)
+5724  AF        00978         XOR     A
+5725  329B5F    00979         LD      (TX_BUF + 20), A
+5728  3E45      00980         LD      A, TFTP_SERVER_PORT
+572A  329C5F    00981         LD      (TX_BUF + 21), A
+                00982 
+                00983         ; Destination Port = CLIENT_TID (Big-Endian)
+572D  3A0E5E    00984         LD      A, (CLIENT_TID + 1)
+5730  329D5F    00985         LD      (TX_BUF + 22), A
+5733  3A0D5E    00986         LD      A, (CLIENT_TID)
+5736  329E5F    00987         LD      (TX_BUF + 23), A
+                00988 
+                00989         ; UDP Length (Big-Endian)
+5739  7C        00990         LD      A, H
+573A  329F5F    00991         LD      (TX_BUF + 24), A
+573D  7D        00992         LD      A, L
+573E  32A05F    00993         LD      (TX_BUF + 25), A
+                00994 
+                00995         ; Clear UDP Checksum before computation
+5741  AF        00996         XOR     A
+5742  32A15F    00997         LD      (TX_BUF + 26), A
+5745  32A25F    00998         LD      (TX_BUF + 27), A
+                00999 
+                01000         ; 2. Build 20-byte IPv4 Header at TX_BUF
+5748  011400    01001         LD      BC, 20
+574B  09        01002         ADD     HL, BC          ; HL = Total IP Packet Length
+574C  E5        01003         PUSH    HL
+                01004 
+574D  3E45      01005         LD      A, 45H          ; Version 4, IHL 5 (20 bytes)
+574F  32875F    01006         LD      (TX_BUF + 0), A
+5752  AF        01007         XOR     A
+5753  32885F    01008         LD      (TX_BUF + 1), A
+5756  7C        01009         LD      A, H
+5757  32895F    01010         LD      (TX_BUF + 2), A
+575A  7D        01011         LD      A, L
+575B  328A5F    01012         LD      (TX_BUF + 3), A
+                01013 
+575E  AF        01014         XOR     A
+575F  328B5F    01015         LD      (TX_BUF + 4), A
+5762  328C5F    01016         LD      (TX_BUF + 5), A
+5765  328D5F    01017         LD      (TX_BUF + 6), A
+5768  328E5F    01018         LD      (TX_BUF + 7), A
+                01019 
+576B  3E40      01020         LD      A, 64           ; TTL = 64
+576D  328F5F    01021         LD      (TX_BUF + 8), A
+5770  3E11      01022         LD      A, IP_PROTO_UDP ; Protocol = 17 (UDP)
+5772  32905F    01023         LD      (TX_BUF + 9), A
+5775  AF        01024         XOR     A
+5776  32915F    01025         LD      (TX_BUF + 10), A
+5779  32925F    01026         LD      (TX_BUF + 11), A
+                01027 
+577C  21C25B    01028         LD      HL, OUR_IP
+577F  11935F    01029         LD      DE, TX_BUF + 12
+5782  010400    01030         LD      BC, 4
+5785  EDB0      01031         LDIR
+5787  21095E    01032         LD      HL, CLIENT_IP
+578A  11975F    01033         LD      DE, TX_BUF + 16
+578D  010400    01034         LD      BC, 4
+5790  EDB0      01035         LDIR
+                01036 
+                01037         ; Compute IPv4 Header Checksum
+5792  21875F    01038         LD      HL, TX_BUF
+5795  011400    01039         LD      BC, 20
+5798  CD935A    01040         CALL    CALC_CSUM_LEN
+579B  7A        01041         LD      A, D
+579C  32915F    01042         LD      (TX_BUF + 10), A
+579F  7B        01043         LD      A, E
+57A0  32925F    01044         LD      (TX_BUF + 11), A
+                01045 
+                01046         ; Compute UDP Checksum (Pseudo-header: SrcIP + DstIP + 0x0011 + UDPLen + UDP Segment)
+57A3  CDB057    01047         CALL    CALC_UDP_CSUM
+                01048 
+57A6  C1        01049         POP     BC              ; BC = Total IP Packet Length
+57A7  C5        01050         PUSH    BC
+57A8  21875F    01051         LD      HL, TX_BUF
+57AB  CDCA5A    01052         CALL    SLIP_SEND
+57AE  C1        01053         POP     BC
+57AF  C9        01054         RET
+                01055 
+                01056 ; --- Calculate RFC 768 UDP Checksum and store at TX_BUF + 26..27 ---
+                01057 CALC_UDP_CSUM:
+57B0  219B5F    01058         LD      HL, TX_BUF + 20
+57B3  ED4B155E  01059         LD      BC, (UDP_LEN_TMP)
+57B7  CD9D5A    01060         CALL    CALC_SUM_RAW    ; Returns un-complemented 16-bit sum in DE
+                01061 
+                01062         ; Add Pseudo-Header: Source IP (TX_BUF+12..15) and Dest IP (TX_BUF+16..19)
+57BA  21935F    01063         LD      HL, TX_BUF + 12
+57BD  0604      01064         LD      B, 4
+                01065 UDP_PH_IP_LP:
+57BF  7E        01066         LD      A, (HL)
+57C0  23        01067         INC     HL
+57C1  4E        01068         LD      C, (HL)
+57C2  23        01069         INC     HL
+57C3  C5        01070         PUSH    BC
+57C4  47        01071         LD      B, A
+57C5  EB        01072         EX      DE, HL
+57C6  09        01073         ADD     HL, BC
+57C7  3001      01074         JR      NC, UDP_PH_NC1
+57C9  23        01075         INC     HL
+                01076 UDP_PH_NC1:
+57CA  EB        01077         EX      DE, HL
+57CB  C1        01078         POP     BC
+57CC  10F1      01079         DJNZ    UDP_PH_IP_LP
+                01080 
+                01081         ; Add Protocol (0x0011 = 17)
+57CE  011100    01082         LD      BC, IP_PROTO_UDP
+57D1  EB        01083         EX      DE, HL
+57D2  09        01084         ADD     HL, BC
+57D3  3001      01085         JR      NC, UDP_PH_NC2
+57D5  23        01086         INC     HL
+                01087 UDP_PH_NC2:
+                01088         ; Add UDP Length (UDP_LEN_TMP)
+57D6  ED4B155E  01089         LD      BC, (UDP_LEN_TMP)
+57DA  09        01090         ADD     HL, BC
+57DB  3001      01091         JR      NC, UDP_PH_NC3
+57DD  23        01092         INC     HL
+                01093 UDP_PH_NC3:
+                01094         ; One's complement result; if 0x0000, RFC 768 requires 0xFFFF
+57DE  7C        01095         LD      A, H
+57DF  2F        01096         CPL
+57E0  57        01097         LD      D, A
+57E1  7D        01098         LD      A, L
+57E2  2F        01099         CPL
+57E3  5F        01100         LD      E, A
+57E4  B2        01101         OR      D
+57E5  2003      01102         JR      NZ, STORE_UDP_CSUM
+57E7  11FFFF    01103         LD      DE, 0FFFFH
+                01104 STORE_UDP_CSUM:
+57EA  7A        01105         LD      A, D
+57EB  32A15F    01106         LD      (TX_BUF + 26), A
+57EE  7B        01107         LD      A, E
+57EF  32A25F    01108         LD      (TX_BUF + 27), A
+57F2  C9        01109         RET
+                01110 
+                01111 ; ==============================================================================
+                01112 ; VERIFY_RX_CSUMS: Validate incoming IPv4 Header & UDP Segment Checksums
+                01113 ; Entry: RX_BUF = IPv4 packet, IX = Start of UDP header, (IP_HDR_LEN) = IHL4
+                01114 ; Exit:  Z = 1 -> Valid IPv4 + UDP checksums
+                01115 ;        Z = 0 -> Corrupted frame (logs 'C' and increments RX_CSUM_ERR)
+                01116 ; ==============================================================================
+                01117 VERIFY_RX_CSUMS:
+                01118         ; 1. Verify IPv4 Header Checksum (one's complement sum over IHL4 == 0xFFFF)
+57F3  21DF61    01119         LD      HL, RX_BUF
+57F6  3A045E    01120         LD      A, (IP_HDR_LEN)
+57F9  4F        01121         LD      C, A
+57FA  0600      01122         LD      B, 0
+57FC  CD9D5A    01123         CALL    CALC_SUM_RAW    ; DE = 16-bit one's complement sum
+57FF  7A        01124         LD      A, D
+5800  A3        01125         AND     E
+5801  FEFF      01126         CP      0FFH            ; Valid IPv4 header sums to 0xFFFF
+5803  2065      01127         JR      NZ, RX_CSUM_BAD
+                01128 
+                01129         ; Validate 8 <= UDP_Len <= (IP_Total_Len - IP_HDR_LEN)
+5805  3AE161    01130         LD      A, (RX_BUF + 2)
+5808  67        01131         LD      H, A
+5809  3AE261    01132         LD      A, (RX_BUF + 3)
+580C  6F        01133         LD      L, A            ; HL = IP Total Length
+580D  3A045E    01134         LD      A, (IP_HDR_LEN)
+5810  5F        01135         LD      E, A
+5811  1600      01136         LD      D, 0
+5813  B7        01137         OR      A
+5814  ED52      01138         SBC     HL, DE          ; HL = Max valid UDP length
+5816  3852      01139         JR      C, RX_CSUM_BAD
+                01140 
+5818  DD5604    01141         LD      D, (IX+4)
+581B  DD5E05    01142         LD      E, (IX+5)       ; DE = UDP Length from header
+581E  B7        01143         OR      A
+581F  ED52      01144         SBC     HL, DE          ; Max_UDP_Len - UDP_Len
+5821  3847      01145         JR      C, RX_CSUM_BAD  ; Reject if UDP_Len > IP payload
+                01146 
+5823  7A        01147         LD      A, D
+5824  B7        01148         OR      A
+5825  2005      01149         JR      NZ, UDP_LEN_OK
+5827  7B        01150         LD      A, E
+5828  FE08      01151         CP      8
+582A  383E      01152         JR      C, RX_CSUM_BAD  ; Reject if UDP_Len < 8
+                01153 UDP_LEN_OK:
+                01154 
+                01155         ; 2. Check if sender populated UDP Checksum (IX+6..IX+7); 0x0000 = disabled
+582C  DD7E06    01156         LD      A, (IX+6)
+582F  DDB607    01157         OR      (IX+7)
+5832  C8        01158         RET     Z               ; Checksum is 0x0000 (optional in IPv4) -> accept
+                01159 
+                01160         ; 3. Sum UDP Header + Payload (length = Big-Endian UDP_Len at IX+4..IX+5)
+5833  DDE5      01161         PUSH    IX
+5835  E1        01162         POP     HL              ; HL = Start of UDP header
+5836  DD4604    01163         LD      B, (IX+4)
+5839  DD4E05    01164         LD      C, (IX+5)       ; BC = UDP length
+583C  CD9D5A    01165         CALL    CALC_SUM_RAW    ; DE = un-complemented sum of UDP segment
+                01166 
+                01167         ; 4. Add IPv4 Pseudo-Header: SrcIP (RX_BUF+12..15) + DstIP (RX_BUF+16..19)
+583F  21EB61    01168         LD      HL, RX_BUF + 12
+5842  0604      01169         LD      B, 4
+                01170 RX_PH_IP_LP:
+5844  7E        01171         LD      A, (HL)
+5845  23        01172         INC     HL
+5846  4E        01173         LD      C, (HL)
+5847  23        01174         INC     HL
+5848  C5        01175         PUSH    BC
+5849  47        01176         LD      B, A
+584A  EB        01177         EX      DE, HL
+584B  09        01178         ADD     HL, BC
+584C  3001      01179         JR      NC, RX_PH_NC1
+584E  23        01180         INC     HL
+                01181 RX_PH_NC1:
+584F  EB        01182         EX      DE, HL
+5850  C1        01183         POP     BC
+5851  10F1      01184         DJNZ    RX_PH_IP_LP
+                01185 
+                01186         ; 5. Add Protocol (0x0011 = 17) and UDP Length (IX+4..IX+5)
+5853  011100    01187         LD      BC, IP_PROTO_UDP
+5856  EB        01188         EX      DE, HL
+5857  09        01189         ADD     HL, BC
+5858  3001      01190         JR      NC, RX_PH_NC2
+585A  23        01191         INC     HL
+                01192 RX_PH_NC2:
+585B  DD4604    01193         LD      B, (IX+4)
+585E  DD4E05    01194         LD      C, (IX+5)
+5861  09        01195         ADD     HL, BC
+5862  3001      01196         JR      NC, RX_PH_NC3
+5864  23        01197         INC     HL
+                01198 RX_PH_NC3:
+                01199         ; Valid RFC 768 UDP packet + pseudo-header sums to 0xFFFF
+5865  7C        01200         LD      A, H
+5866  A5        01201         AND     L
+5867  FEFF      01202         CP      0FFH
+5869  C8        01203         RET     Z               ; Valid checksum -> Z = 1
+                01204 RX_CSUM_BAD:
+586A  211A5E    01205         LD      HL, RX_CSUM_ERR
+586D  34        01206         INC     (HL)            ; Count corrupted frames for transfer summary
+586E  21D45C    01207         LD      HL, MSG_CSUM_ERR ; Print 'C' inline so corruption is visible
+5871  CD6744    01208         CALL    DOS_DSPLY
+5874  F601      01209         OR      1               ; Force Z = 0 (invalid)
+5876  C9        01210         RET
+                01211 
+                01212 ; ==============================================================================
+                01213 ; ICMP ECHO (PING) SERVER HANDLER
+                01214 ; ==============================================================================
+                01215 HANDLE_ICMP:
+                01216         ; HL = Start of ICMP Header (RX_BUF + IP_HDR_LEN)
+5877  3A045E    01217         LD      A, (IP_HDR_LEN)
+587A  4F        01218         LD      C, A
+587B  0600      01219         LD      B, 0
+587D  21DF61    01220         LD      HL, RX_BUF
+5880  09        01221         ADD     HL, BC
+                01222 
+                01223         ; Check ICMP Type == 8 (Echo Request) and Code == 0
+5881  7E        01224         LD      A, (HL)
+5882  FE08      01225         CP      ICMP_ECHO_REQ
+5884  C0        01226         RET     NZ
+5885  23        01227         INC     HL
+5886  7E        01228         LD      A, (HL)
+5887  B7        01229         OR      A
+5888  C0        01230         RET     NZ
+5889  2B        01231         DEC     HL
+                01232 
+                01233         ; Set ICMP Type = 0 (Echo Reply) and clear checksum
+588A  3600      01234         LD      (HL), ICMP_ECHO_REPLY
+588C  23        01235         INC     HL
+588D  23        01236         INC     HL
+588E  AF        01237         XOR     A
+588F  77        01238         LD      (HL), A
+5890  23        01239         INC     HL
+5891  77        01240         LD      (HL), A
+5892  2B        01241         DEC     HL
+5893  2B        01242         DEC     HL
+5894  2B        01243         DEC     HL
+                01244 
+                01245         ; Compute ICMP Message Length = IP_Total_Len - IP_Header_Len
+5895  E5        01246         PUSH    HL
+5896  3AE161    01247         LD      A, (RX_BUF + 2)
+5899  57        01248         LD      D, A
+589A  3AE261    01249         LD      A, (RX_BUF + 3)
+589D  5F        01250         LD      E, A
+589E  EB        01251         EX      DE, HL
+589F  B7        01252         OR      A
+58A0  ED42      01253         SBC     HL, BC
+58A2  44        01254         LD      B, H
+58A3  4D        01255         LD      C, L
+58A4  E1        01256         POP     HL
+                01257 
+                01258         ; Calculate 16-bit One's Complement Checksum over ICMP message
+58A5  E5        01259         PUSH    HL
+58A6  CD935A    01260         CALL    CALC_CSUM_LEN
+58A9  E1        01261         POP     HL
+58AA  23        01262         INC     HL
+58AB  23        01263         INC     HL
+58AC  72        01264         LD      (HL), D
+58AD  23        01265         INC     HL
+58AE  73        01266         LD      (HL), E
+                01267 
+                01268         ; Swap Source IP and Destination IP
+58AF  21EB61    01269         LD      HL, RX_BUF + 12
+58B2  11055E    01270         LD      DE, TEMP_IP
+58B5  010400    01271         LD      BC, 4
+58B8  EDB0      01272         LDIR
+                01273 
+58BA  21C25B    01274         LD      HL, OUR_IP
+58BD  11EB61    01275         LD      DE, RX_BUF + 12
+58C0  010400    01276         LD      BC, 4
+58C3  EDB0      01277         LDIR
+                01278 
+58C5  21055E    01279         LD      HL, TEMP_IP
+58C8  11EF61    01280         LD      DE, RX_BUF + 16
+58CB  010400    01281         LD      BC, 4
+58CE  EDB0      01282         LDIR
+                01283 
+                01284         ; Recompute IPv4 Header Checksum
+58D0  AF        01285         XOR     A
+58D1  32E961    01286         LD      (RX_BUF + 10), A
+58D4  32EA61    01287         LD      (RX_BUF + 11), A
+58D7  21DF61    01288         LD      HL, RX_BUF
+58DA  3A045E    01289         LD      A, (IP_HDR_LEN)
+58DD  4F        01290         LD      C, A
+58DE  0600      01291         LD      B, 0
+58E0  CD935A    01292         CALL    CALC_CSUM_LEN
+58E3  7A        01293         LD      A, D
+58E4  32E961    01294         LD      (RX_BUF + 10), A
+58E7  7B        01295         LD      A, E
+58E8  32EA61    01296         LD      (RX_BUF + 11), A
+                01297 
+                01298         ; Print "[PING] Echo Reply -> <CLIENT_IP>" when idle, or '!' during file transfer
+58EB  3A015E    01299         LD      A, (SRV_STATE)
+58EE  B7        01300         OR      A
+58EF  2014      01301         JR      NZ, PING_INLINE_DOT
+                01302 
+58F1  21A25C    01303         LD      HL, MSG_PING_HDR
+58F4  CD6744    01304         CALL    DOS_DSPLY
+58F7  21055E    01305         LD      HL, TEMP_IP
+58FA  CDBA59    01306         CALL    PRINT_IP
+58FD  21BA5C    01307         LD      HL, MSG_CRLF
+5900  CD6744    01308         CALL    DOS_DSPLY
+5903  1806      01309         JR      SEND_PING_FRAME
+                01310 
+                01311 PING_INLINE_DOT:
+5905  21B85C    01312         LD      HL, MSG_PING_TX
+5908  CD6744    01313         CALL    DOS_DSPLY
+                01314 
+                01315 SEND_PING_FRAME:
+                01316         ; Transmit ICMP Echo Reply over SLIP
+590B  3AE161    01317         LD      A, (RX_BUF + 2)
+590E  47        01318         LD      B, A
+590F  3AE261    01319         LD      A, (RX_BUF + 3)
+5912  4F        01320         LD      C, A
+5913  21DF61    01321         LD      HL, RX_BUF
+5916  C3CA5A    01322         JP      SLIP_SEND
+                01323 
+                01324 ; ==============================================================================
+                01325 ; STATUS & PROGRESS DISPLAY HELPERS
+                01326 ; ==============================================================================
+                01327 PRINT_TRANSFER_SUMMARY:
+5919  21D65C    01328         LD      HL, MSG_OK_PRE
+591C  CD6744    01329         CALL    DOS_DSPLY
+                01330 
+591F  2A175E    01331         LD      HL, (BLK_COUNT)
+5922  CDF059    01332         CALL    PRINT_DEC16
+                01333 
+5925  21DC5C    01334         LD      HL, MSG_BLKS_MID
+5928  CD6744    01335         CALL    DOS_DSPLY
+                01336 
+592B  2A1D5E    01337         LD      HL, (TOTAL_BYTES + 2)
+592E  7C        01338         LD      A, H
+592F  B5        01339         OR      L
+5930  200E      01340         JR      NZ, PRINT_LARGE_KB
+                01341 
+5932  2A1B5E    01342         LD      HL, (TOTAL_BYTES)
+5935  CDF059    01343         CALL    PRINT_DEC16
+5938  21E45C    01344         LD      HL, MSG_BYTES_END
+593B  CD6744    01345         CALL    DOS_DSPLY
+593E  181C      01346         JR      CHECK_UART_SUMMARY
+                01347 
+                01348 PRINT_LARGE_KB:
+5940  2A1B5E    01349         LD      HL, (TOTAL_BYTES)
+5943  ED5B1D5E  01350         LD      DE, (TOTAL_BYTES + 2)
+5947  060A      01351         LD      B, 10
+                01352 SHR10_LP:
+5949  CB3A      01353         SRL     D
+594B  CB1B      01354         RR      E
+594D  CB1C      01355         RR      H
+594F  CB1D      01356         RR      L
+5951  10F6      01357         DJNZ    SHR10_LP
+5953  CDF059    01358         CALL    PRINT_DEC16
+5956  21EC5C    01359         LD      HL, MSG_KB_END
+5959  CD6744    01360         CALL    DOS_DSPLY
+                01361 
+                01362 CHECK_UART_SUMMARY:
+                01363         ; Fetch and clear URX_ERR
+595C  3A195E    01364         LD      A, (URX_ERR)
+595F  47        01365         LD      B, A
+5960  AF        01366         XOR     A
+5961  32195E    01367         LD      (URX_ERR), A
+5964  3A1A5E    01368         LD      A, (RX_CSUM_ERR)
+5967  4F        01369         LD      C, A
+5968  AF        01370         XOR     A
+5969  321A5E    01371         LD      (RX_CSUM_ERR), A
+                01372 
+596C  78        01373         LD A, B
+596D  B1        01374         OR C
+596E  2843      01375         JR      Z, SUMMARY_DONE ; No UART/buffer/checksum errors -> newline
+                01376 
+5970  C5        01377         PUSH BC
+5971  21F15C    01378         LD      HL, MSG_UART_WARN
+5974  CD6744    01379         CALL    DOS_DSPLY
+5977  C1        01380         POP     BC
+                01381 
+                01382 CHK_ERR_OVR:
+5978  CB68      01383         BIT     5, B            ; Bit 5 = UART hardware overrun
+597A  2808      01384         JR      Z, CHK_ERR_FRM
+597C  C5        01385         PUSH    BC
+597D  21F85C    01386         LD      HL, MSG_ERR_OVR
+5980  CD6744    01387         CALL    DOS_DSPLY
+5983  C1        01388         POP     BC
+                01389 
+                01390 CHK_ERR_FRM:
+5984  CB60      01391         BIT     4, B            ; Bit 4 = UART framing error
+5986  2808      01392         JR      Z, CHK_ERR_PAR
+5988  C5        01393         PUSH    BC
+5989  21FD5C    01394         LD      HL, MSG_ERR_FRM
+598C  CD6744    01395         CALL    DOS_DSPLY
+598F  C1        01396         POP     BC
+                01397 
+                01398 CHK_ERR_PAR:
+5990  CB58      01399         BIT     3, B            ; Bit 3 = UART parity error
+5992  2808      01400         JR      Z, CHK_ERR_CSUM
+5994  C5        01401         PUSH    BC
+5995  21025D    01402         LD      HL, MSG_ERR_PAR
+5998  CD6744    01403         CALL    DOS_DSPLY
+599B  C1        01404         POP     BC
+                01405 CHK_ERR_CSUM:
+599C  79        01406         LD      A, C            ; C = RX_CSUM_ERR count
+599D  B7        01407         OR      A
+599E  280C      01408         JR      Z, END_UART_WARN
+59A0  21075D    01409         LD      HL, MSG_ERR_CSUM
+59A3  CD6744    01410         CALL    DOS_DSPLY
+59A6  69        01411         LD      L, C
+59A7  2600      01412         LD      H, 0
+59A9  CDF059    01413         CALL    PRINT_DEC16
+                01414 END_UART_WARN:
+59AC  210E5D    01415        LD      HL, MSG_ERR_END  ; Prints ']' + 0DH newline
+59AF  CD6744    01416         CALL    DOS_DSPLY
+59B2  C9        01417        RET
+                01418 
+                01419 SUMMARY_DONE:
+59B3  21BA5C    01420         LD      HL, MSG_CRLF
+59B6  CD6744    01421         CALL    DOS_DSPLY
+59B9  C9        01422         RET
+                01423 
+                01424 PRINT_IP:
+59BA  E5        01425         PUSH    HL
+59BB  5E        01426         LD      E, (HL)
+59BC  1600      01427         LD      D, 0
+59BE  EB        01428         EX      DE, HL
+59BF  CDF059    01429         CALL    PRINT_DEC16
+59C2  CDE959    01430         CALL    PRINT_DOT_CHAR
+                01431 
+59C5  E1        01432         POP     HL
+59C6  23        01433         INC     HL
+59C7  E5        01434         PUSH    HL
+59C8  5E        01435         LD      E, (HL)
+59C9  1600      01436         LD      D, 0
+59CB  EB        01437         EX      DE, HL
+59CC  CDF059    01438         CALL    PRINT_DEC16
+59CF  CDE959    01439         CALL    PRINT_DOT_CHAR
+                01440 
+59D2  E1        01441         POP     HL
+59D3  23        01442         INC     HL
+59D4  E5        01443         PUSH    HL
+59D5  5E        01444         LD      E, (HL)
+59D6  1600      01445         LD      D, 0
+59D8  EB        01446         EX      DE, HL
+59D9  CDF059    01447         CALL    PRINT_DEC16
+59DC  CDE959    01448         CALL    PRINT_DOT_CHAR
+                01449 
+59DF  E1        01450         POP     HL
+59E0  23        01451         INC     HL
+59E1  5E        01452         LD      E, (HL)
+59E2  1600      01453         LD      D, 0
+59E4  EB        01454         EX      DE, HL
+59E5  CDF059    01455         CALL    PRINT_DEC16
+59E8  C9        01456         RET
+                01457 
+                01458 PRINT_DOT_CHAR:
+59E9  21D05C    01459         LD      HL, MSG_DOT
+59EC  CD6744    01460         CALL    DOS_DSPLY
+59EF  C9        01461         RET
+                01462 
+                01463 PRINT_DEC16:
+59F0  111F5E    01464         LD      DE, NUM_STR_BUF
+59F3  01F0D8    01465         LD      BC, -10000
+59F6  CD265A    01466         CALL    DEC16_DIGIT
+59F9  0118FC    01467         LD      BC, -1000
+59FC  CD265A    01468         CALL    DEC16_DIGIT
+59FF  019CFF    01469         LD      BC, -100
+5A02  CD265A    01470         CALL    DEC16_DIGIT
+5A05  01F6FF    01471         LD      BC, -10
+5A08  CD265A    01472         CALL    DEC16_DIGIT
+5A0B  7D        01473         LD      A, L
+5A0C  C630      01474         ADD     A, '0'
+5A0E  12        01475         LD      (DE), A
+5A0F  13        01476         INC     DE
+5A10  3E03      01477         LD      A, 03H
+5A12  12        01478         LD      (DE), A
+                01479 
+5A13  211F5E    01480         LD      HL, NUM_STR_BUF
+                01481 STRIP_ZERO_LP:
+5A16  7E        01482         LD      A, (HL)
+5A17  FE30      01483         CP      '0'
+5A19  2007      01484         JR      NZ, PRINT_NUM_STR
+5A1B  23        01485         INC     HL
+5A1C  7E        01486         LD      A, (HL)
+5A1D  FE03      01487         CP      03H
+5A1F  20F5      01488         JR      NZ, STRIP_ZERO_LP
+5A21  2B        01489         DEC     HL
+                01490 
+                01491 PRINT_NUM_STR:
+5A22  CD6744    01492         CALL    DOS_DSPLY
+5A25  C9        01493         RET
+                01494 
+                01495 DEC16_DIGIT:
+5A26  3E2F      01496         LD      A, '0' - 1
+                01497 DEC16_SUB_LP:
+5A28  3C        01498         INC     A
+5A29  09        01499         ADD     HL, BC
+5A2A  38FC      01500         JR      C, DEC16_SUB_LP
+5A2C  ED42      01501         SBC     HL, BC
+5A2E  12        01502         LD      (DE), A
+5A2F  13        01503         INC     DE
+5A30  C9        01504         RET
+                01505 
+                01506 ADD_TOTAL_BYTES:
+5A31  2A1B5E    01507         LD      HL, (TOTAL_BYTES)
+5A34  09        01508         ADD     HL, BC
+5A35  221B5E    01509         LD      (TOTAL_BYTES), HL
+5A38  D0        01510         RET     NC
+5A39  2A1D5E    01511         LD      HL, (TOTAL_BYTES + 2)
+5A3C  23        01512         INC     HL
+5A3D  221D5E    01513         LD      (TOTAL_BYTES + 2), HL
+5A40  C9        01514         RET
+                01515 
+                01516 ; ==============================================================================
+                01517 ; IP ADDRESS & SUBNET MASK VALIDATION
+                01518 ; ==============================================================================
+                01519 CHECK_DEST_IP:
+                01520         ; 1. Exact match against OUR_IP (192.168.7.1)
+5A41  21EF61    01521         LD      HL, RX_BUF + 16
+5A44  11C25B    01522         LD      DE, OUR_IP
+5A47  CDB85B    01523         CALL    CMP_4BYTES
+5A4A  C8        01524         RET     Z
+                01525 
+                01526         ; 2. Check subnet-directed broadcast using NETMASK (255.255.255.0)
+5A4B  0604      01527         LD      B, 4
+5A4D  21EF61    01528         LD      HL, RX_BUF + 16
+5A50  11C25B    01529         LD      DE, OUR_IP
+5A53  DD21C65B  01530         LD      IX, NETMASK
+                01531 BCAST_LP:
+5A57  7E        01532         LD      A, (HL)
+5A58  DDA600    01533         AND     (IX+0)
+5A5B  4F        01534         LD      C, A
+5A5C  1A        01535         LD      A, (DE)
+5A5D  DDA600    01536         AND     (IX+0)
+5A60  B9        01537         CP      C
+5A61  C0        01538         RET     NZ
+                01539 
+5A62  7E        01540         LD      A, (HL)
+5A63  DDB600    01541         OR      (IX+0)
+5A66  FEFF      01542         CP      0FFH
+5A68  C0        01543         RET     NZ
+                01544 
+5A69  23        01545         INC     HL
+5A6A  13        01546         INC     DE
+5A6B  DD23      01547         INC     IX
+5A6D  10E8      01548         DJNZ    BCAST_LP
+5A6F  AF        01549         XOR     A
+5A70  C9        01550         RET
+                01551 
+                01552 ; ==============================================================================
+                01553 ; CLEANUP & EXIT ROUTINES
+                01554 ; ==============================================================================
+                01555 ABORT_TRANSFER:
+5A71  3A015E    01556         LD      A, (SRV_STATE)
+5A74  B7        01557         OR      A
+5A75  C8        01558         RET     Z
+5A76  11675E    01559         LD      DE, FCB
+5A79  CD2844    01560         CALL    DOS_CLOSE
+5A7C  AF        01561         XOR     A
+5A7D  32015E    01562         LD      (SRV_STATE), A
+5A80  C9        01563         RET
+                01564 
+                01565 EXIT_SERVER:
+5A81  CD715A    01566         CALL    ABORT_TRANSFER
+5A84  21BA5C    01567         LD      HL, MSG_CRLF
+5A87  CD6744    01568         CALL    DOS_DSPLY
+5A8A  21AB5D    01569         LD      HL, MSG_EXIT
+5A8D  CD6744    01570         CALL    DOS_DSPLY
+5A90  C32D40    01571         JP      DOS_EXIT
+                01572 
+                01573 ; ==============================================================================
+                01574 ; GENERIC 16-BIT ONE'S COMPLEMENT CHECKSUM
+                01575 ; ==============================================================================
+                01576 CALC_CSUM_LEN:
+5A93  CD9D5A    01577         CALL    CALC_SUM_RAW
+5A96  7A        01578         LD      A, D
+5A97  2F        01579         CPL
+5A98  57        01580         LD      D, A
+5A99  7B        01581         LD      A, E
+5A9A  2F        01582         CPL
+5A9B  5F        01583         LD      E, A
+5A9C  C9        01584         RET
+                01585 
+                01586 CALC_SUM_RAW:
+5A9D  110000    01587         LD      DE, 0
+                01588 CSUM_WORD_LP:
+5AA0  78        01589         LD      A, B
+5AA1  B1        01590         OR      C
+5AA2  C8        01591         RET     Z
+                01592 
+5AA3  78        01593         LD      A, B
+5AA4  B7        01594         OR      A
+5AA5  2012      01595         JR      NZ, CSUM_TWO_BYTES
+5AA7  79        01596         LD      A, C
+5AA8  FE01      01597         CP      1
+5AAA  200D      01598         JR      NZ, CSUM_TWO_BYTES
+                01599 
+5AAC  7E        01600         LD      A, (HL)
+5AAD  C5        01601         PUSH    BC
+5AAE  47        01602         LD      B, A
+5AAF  0E00      01603         LD      C, 0
+5AB1  EB        01604         EX      DE, HL
+5AB2  09        01605         ADD     HL, BC
+5AB3  3001      01606         JR      NC, CSUM_ODD_NC
+5AB5  23        01607         INC     HL
+                01608 CSUM_ODD_NC:
+5AB6  EB        01609         EX      DE, HL
+5AB7  C1        01610         POP     BC
+5AB8  C9        01611         RET
+                01612 
+                01613 CSUM_TWO_BYTES:
+5AB9  7E        01614         LD      A, (HL)
+5ABA  23        01615         INC     HL
+5ABB  0B        01616         DEC     BC
+5ABC  C5        01617         PUSH    BC
+5ABD  47        01618         LD      B, A
+5ABE  4E        01619         LD      C, (HL)
+5ABF  23        01620         INC     HL
+5AC0  EB        01621         EX      DE, HL
+5AC1  09        01622         ADD     HL, BC
+5AC2  3001      01623         JR      NC, CSUM_EVEN_NC
+5AC4  23        01624         INC     HL
+                01625 CSUM_EVEN_NC:
+5AC5  EB        01626         EX      DE, HL
+5AC6  C1        01627         POP     BC
+5AC7  0B        01628         DEC     BC
+5AC8  18D6      01629         JR      CSUM_WORD_LP
+                01630 
+                01631 ; ==============================================================================
+                01632 ; SLIP FRAMING & TIMEOUT-AWARE RS-232 DRIVER
+                01633 ; ==============================================================================
+                01634 SLIP_SEND:
+5ACA  3EC0      01635         LD      A, SLIP_END
+5ACC  CD515B    01636         CALL    RS232_TX
+                01637 SLIP_TX_LP:
+5ACF  7E        01638         LD      A, (HL)
+5AD0  FEC0      01639         CP      SLIP_END
+5AD2  2809      01640         JR      Z, TX_ESC_END
+5AD4  FEDB      01641         CP      SLIP_ESC
+5AD6  2811      01642         JR      Z, TX_ESC_ESC
+5AD8  CD515B    01643         CALL    RS232_TX
+5ADB  1816      01644         JR      SLIP_TX_NX
+                01645 TX_ESC_END:
+5ADD  3EDB      01646         LD      A, SLIP_ESC
+5ADF  CD515B    01647         CALL    RS232_TX
+5AE2  3EDC      01648         LD      A, SLIP_ESC_END
+5AE4  CD515B    01649         CALL    RS232_TX
+5AE7  180A      01650         JR      SLIP_TX_NX
+                01651 TX_ESC_ESC:
+5AE9  3EDB      01652         LD      A, SLIP_ESC
+5AEB  CD515B    01653         CALL    RS232_TX
+5AEE  3EDD      01654         LD      A, SLIP_ESC_ESC
+5AF0  CD515B    01655         CALL    RS232_TX
+                01656 SLIP_TX_NX:
+5AF3  23        01657         INC     HL
+5AF4  0B        01658         DEC     BC
+5AF5  78        01659         LD      A, B
+5AF6  B1        01660         OR      C
+5AF7  20D6      01661         JR      NZ, SLIP_TX_LP
+5AF9  3EC0      01662         LD      A, SLIP_END
+5AFB  C3515B    01663         JP      RS232_TX
+                01664 
+                01665 ; ==============================================================================
+                01666 ; SLIP_RECV: Receive one SLIP-framed IP packet into RX_BUF
+                01667 ; Exit: Carry = 0 -> Valid frame received, byte length in BC (1..600)
+                01668 ;       Carry = 1 -> Timeout occurred before complete SLIP_END frame arrived
+                01669 ; ==============================================================================
+                01670 SLIP_RECV:
+5AFE  21DF61    01671         LD      HL, RX_BUF
+5B01  010000    01672         LD      BC, 0
+                01673 
+                01674 SLIP_RX_LP:
+5B04  CD5C5B    01675         CALL    RS232_RX_TO     ; Returns Carry = 1 on timeout, byte in A & D
+5B07  D8        01676         RET     C               ; Return timeout to MAIN_LOOP (discards partial frame)
+                01677 
+5B08  FEC0      01678         CP      SLIP_END
+5B0A  282D      01679         JR      Z, RX_DONE
+5B0C  FEDB      01680         CP      SLIP_ESC
+5B0E  280F      01681         JR      Z, RX_ESC
+                01682 
+                01683 STORE_B:
+                01684         ; Guard against buffer overflow (> 600 bytes)
+5B10  78        01685         LD      A, B
+5B11  FE02      01686         CP      2
+5B13  3805      01687         JR      C, DO_STORE_B
+5B15  79        01688         LD      A, C
+5B16  FE58      01689         CP      58H             ; 0x0258 = 600 bytes max
+5B18  30EA      01690         JR      NC, SLIP_RX_LP
+                01691 DO_STORE_B:
+5B1A  72        01692         LD      (HL), D
+5B1B  23        01693         INC     HL
+5B1C  03        01694         INC     BC
+5B1D  18E5      01695         JR      SLIP_RX_LP
+                01696 
+                01697 RX_ESC:
+5B1F  CD5C5B    01698         CALL    RS232_RX_TO
+5B22  D8        01699         RET     C               ; Return timeout if sender stalled mid-escape
+5B23  FEDC      01700         CP      SLIP_ESC_END
+5B25  280A      01701         JR      Z, UNESC_END
+5B27  FEDD      01702         CP      SLIP_ESC_ESC
+5B29  280A      01703         JR      Z, UNESC_ESC
+5B2B  FEC0      01704         CP      SLIP_END
+5B2D  280A      01705         JR      Z, RX_DONE
+5B2F  18DF      01706         JR      STORE_B
+                01707 UNESC_END:
+5B31  16C0      01708         LD      D, SLIP_END
+5B33  18DB      01709         JR      STORE_B
+                01710 UNESC_ESC:
+5B35  16DB      01711         LD      D, SLIP_ESC
+5B37  18D7      01712         JR      STORE_B
+                01713 
+                01714 RX_DONE:
+5B39  78        01715         LD      A, B
+5B3A  B1        01716         OR      C
+5B3B  28C7      01717         JR      Z, SLIP_RX_LP   ; Ignore empty/leading SLIP_END delimiters
+5B3D  B7        01718         OR      A               ; Clear Carry = valid frame received
+5B3E  C9        01719         RET
+                01720 
+                01721 ; ==============================================================================
+                01722 ; INIT_RS232: Reset UART, set 9600 8-N-1
+                01723 ; ==============================================================================
+                01724 INIT_RS232:
+                01725         ; Reset error flags
+5B3F  AF        01726         XOR     A
+5B40  32195E    01727         LD      (URX_ERR), A
+5B43  321A5E    01728         LD      (RX_CSUM_ERR), A
+                01729 
+5B46  D3E8      01730         OUT     (UART_RESET), A
+5B48  3EEE      01731         LD      A, 0EEH         ; 9600 Baud TX/RX (use 0CCH for 4800 baud)
+5B4A  D3E9      01732         OUT     (UART_BAUD), A
+5B4C  3EEC      01733         LD      A, 0ECH         ; 8N1, DTR/RTS active
+5B4E  D3EA      01734         OUT     (UART_CTRL), A
+5B50  C9        01735         RET
+                01736 
+                01737 ; ==============================================================================
+                01738 ; TX_PUT: Polled transmit helper (waits for Transmitter Holding Register Empty)
+                01739 ; ==============================================================================
+                01740 RS232_TX:
+5B51  F5        01741         PUSH    AF
+                01742 TX_WT:
+5B52  DBEA      01743         IN      A, (UART_CTRL)
+5B54  CB77      01744         BIT     6, A
+5B56  28FA      01745         JR      Z, TX_WT
+5B58  F1        01746         POP     AF
+5B59  D3EB      01747         OUT     (UART_DATA), A
+5B5B  C9        01748         RET
+                01749 
+                01750 ; ==============================================================================
+                01751 ; RS232_RX_TO: Receive 1 byte into A (and D) with timeout via TIMER$ pointer
+                01752 ; Exit: Carry = 0 -> Byte received in A and D
+                01753 ;       Carry = 1 -> Timed out waiting for byte
+                01754 ; ==============================================================================
+                01755 RS232_RX_TO:
+5B5C  3A005E    01756         LD      A, (TIMER_VALID)
+5B5F  B7        01757         OR      A
+5B60  2822      01758         JR      Z, RX_SOFTWARE_TO
+                01759 
+                01760         ; Use live DOS TIMER$ byte (4288H on Model III LDOS, 4040H ROM)
+5B62  3A015E    01761         LD      A, (SRV_STATE)
+5B65  B7        01762         OR      A
+5B66  3E0C      01763         LD      A, 12           ; ~0.4s poll timeout when idle (30 Hz)
+5B68  2802      01764         JR      Z, SET_HW_TO
+5B6A  3E5A      01765         LD      A, 90           ; ~3.0s timeout during active disk transfer (30 Hz)
+                01766 SET_HW_TO:
+5B6C  5F        01767         LD      E, A
+5B6D  E5        01768         PUSH    HL
+5B6E  2AFE5D    01769         LD      HL, (TIMER_ADDR)
+5B71  7E        01770         LD      A, (HL)
+5B72  83        01771         ADD     A, E
+5B73  5F        01772         LD      E, A
+                01773 RX_WT_HW:
+5B74  CDA25B    01774         CALL    URX_GET
+5B77  2007      01775         JR      NZ, RX_READY_HW
+5B79  7E        01776         LD      A, (HL)
+5B7A  BB        01777         CP      E
+5B7B  20F7      01778         JR      NZ, RX_WT_HW
+5B7D  E1        01779         POP     HL
+5B7E  37        01780         SCF                     ; Set Carry = Timeout
+5B7F  C9        01781         RET
+                01782 RX_READY_HW:
+5B80  E1        01783         POP     HL
+5B81  57        01784         LD      D, A
+5B82  B7        01785         OR      A               ; Clear Carry = Byte received
+5B83  C9        01786         RET
+                01787 
+                01788 ; --- Fallback calibrated software loop timeout if clock IRQ is disabled ---
+                01789 RX_SOFTWARE_TO:
+5B84  C5        01790         PUSH    BC
+5B85  3A015E    01791         LD      A, (SRV_STATE)
+5B88  B7        01792         OR      A
+5B89  01B80B    01793         LD      BC, 3000        ; Short idle poll (scaled for 2.03 MHz)
+5B8C  2803      01794         JR      Z, RX_WT_SW
+5B8E  01B888    01795         LD      BC, 35000       ; Long active transfer poll (scaled for 2.03 MHz)
+                01796 RX_WT_SW:
+5B91  CDA25B    01797         CALL    URX_GET
+5B94  2008      01798         JR      NZ, RX_READY_SW
+5B96  0B        01799         DEC     BC
+5B97  78        01800         LD      A, B
+5B98  B1        01801         OR      C
+5B99  20F6      01802         JR      NZ, RX_WT_SW
+5B9B  C1        01803         POP     BC
+5B9C  37        01804         SCF
+5B9D  C9        01805         RET
+                01806 RX_READY_SW:
+5B9E  C1        01807         POP     BC
+5B9F  57        01808         LD      D, A
+5BA0  B7        01809         OR      A
+5BA1  C9        01810         RET
+                01811 
+                01812 ; ==============================================================================
+                01813 ; URX_GET: Non-blocking read from UART
+                01814 ; Exit: Z = 1 -> Buffer empty (A = 0)
+                01815 ;       Z = 0 -> Byte retrieved in A
+                01816 ; ==============================================================================
+                01817 URX_GET:
+5BA2  DBEA      01818         IN      A, (UART_CTRL)
+5BA4  CB7F      01819         BIT     7, A
+5BA6  C8        01820         RET     Z
+                01821         ; Check Error Bits for Overrun (bit 5), Framing (bit 4), Parity (bit 3)
+5BA7  E638      01822         AND     00111000B       ; Mask bits 5 (OVR), 4 (FRM), 3 (PAR)
+5BA9  2809      01823         JR      Z, RX_RD
+5BAB  57        01824         LD      D, A
+5BAC  3A195E    01825         LD      A, (URX_ERR)
+5BAF  B2        01826         OR      D
+5BB0  32195E    01827         LD      (URX_ERR), A    ; Latch error flags for transfer summary
+5BB3  AF        01828         XOR     A
+                01829 RX_RD:
+5BB4  3C        01830         INC     A
+5BB5  DBEB      01831         IN      A, (UART_DATA)
+5BB7  C9        01832         RET
+                01833 
+                01834 CMP_4BYTES:
+5BB8  0604      01835         LD      B, 4
+                01836 CMP_LP:
+5BBA  1A        01837         LD      A, (DE)
+5BBB  BE        01838         CP      (HL)
+5BBC  C0        01839         RET     NZ
+5BBD  23        01840         INC     HL
+5BBE  13        01841         INC     DE
+5BBF  10F9      01842         DJNZ    CMP_LP
+5BC1  C9        01843         RET
+                01844 
+                01845 ; ==============================================================================
+                01846 ; NETWORK CONFIGURATION, MESSAGES & BUFFERS
+                01847 ; ==============================================================================
+5BC2  C0A80701  01848 OUR_IP:        DB 192, 168, 7, 1     ; TRS-80 Server IP Address
+5BC6  FFFFFF00  01849 NETMASK:       DB 255, 255, 255, 0   ; Subnet Mask (/24)
+                01850 
+5BCA  55736167  01851 MSG_USAGE:     DB 'Usage: TFTPSRV [:0..7 | -D :0..7]', 0DH
+      65 3A 20 54 46 54 50 53
+      52 56 20 5B 3A 30 2E 2E
+      37 20 7C 20 2D 44 20 3A
+      30 2E 2E 37 5D 0D      
+5BEC  3D3D3D20  01852 MSG_BANNER:    DB '=== TRS-80 Model III TFTP & ICMP Ping Server (SLIP) ===', 0DH
+      54 52 53 2D 38 30 20 4D
+      6F 64 65 6C 20 49 49 49
+      20 54 46 54 50 20 26 20
+      49 43 4D 50 20 50 69 6E
+      67 20 53 65 72 76 65 72
+      20 28 53 4C 49 50 29 20
+      3D 3D 3D 0D            
+5C24  49503A20  01853 MSG_NETCFG:    DB 'IP: 192.168.7.1  Mask: 255.255.255.0  UART: 9600 8N1', 0DH
+      31 39 32 2E 31 36 38 2E
+      37 2E 31 20 20 4D 61 73
+      6B 3A 20 32 35 35 2E 32
+      35 35 2E 32 35 35 2E 30
+      20 20 55 41 52 54 3A 20
+      39 36 30 30 20 38 4E 31
+      0D                     
+5C59  54617267  01854 MSG_DRVCFG:    DB 'Target Drive: '
+      65 74 20 44 72 69 76 65
+      3A 20                  
+5C67  44656661  01855 MSG_DRV_SPEC:  DB 'Default', 0DH
+      75 6C 74 0D            
+5C6F  4C697374  01856 MSG_LISTEN:    DB 'Listening on UDP Port 69 & ICMP (BREAK to exit)...', 0DH
+      65 6E 69 6E 67 20 6F 6E
+      20 55 44 50 20 50 6F 72
+      74 20 36 39 20 26 20 49
+      43 4D 50 20 28 42 52 45
+      41 4B 20 74 6F 20 65 78
+      69 74 29 2E 2E 2E 0D   
+                01857 
+5CA2  5B50494E  01858 MSG_PING_HDR:  DB '[PING] Echo Reply -> ', 03H
+      47 5D 20 45 63 68 6F 20
+      52 65 70 6C 79 20 2D 3E
+      20 03                  
+5CB8  2103      01859 MSG_PING_TX:   DB '!', 03H
+5CBA  0D        01860 MSG_CRLF:      DB 0DH
+                01861 
+5CBB  5B474554  01862 MSG_RRQ_TAG:   DB '[GET]  ', 03H
+      5D 20 20 03            
+5CC3  5B505554  01863 MSG_WRQ_TAG:   DB '[PUT]  ', 03H
+      5D 20 20 03            
+5CCB  202D3E20  01864 MSG_ARROW:     DB ' -> ', 03H
+      03                     
+5CD0  2E03      01865 MSG_DOT:       DB '.', 03H
+5CD2  5203      01866 MSG_RETRY:     DB 'R', 03H
+5CD4  4303      01867 MSG_CSUM_ERR:  DB 'C', 03H
+5CD6  204F4B20  01868 MSG_OK_PRE:    DB ' OK (', 03H
+      28 03                  
+5CDC  20626C6B  01869 MSG_BLKS_MID:  DB ' blks, ', 03H
+      73 2C 20 03            
+5CE4  20627974  01870 MSG_BYTES_END: DB ' bytes)', 03H
+      65 73 29 03            
+5CEC  204B4229  01871 MSG_KB_END:    DB ' KB)', 03H
+      03                     
+5CF1  205B4552  01872 MSG_UART_WARN: DB ' [ERR:', 03H
+      52 3A 03               
+5CF8  204F5652  01873 MSG_ERR_OVR:   DB ' OVR', 03H
+      03                     
+5CFD  2046524D  01874 MSG_ERR_FRM:   DB ' FRM', 03H
+      03                     
+5D02  20504152  01875 MSG_ERR_PAR:   DB ' PAR', 03H
+      03                     
+5D07  20435355  01876 MSG_ERR_CSUM:  DB ' CSUM:', 03H
+      4D 3A 03               
+5D0E  5D0D      01877 MSG_ERR_END:   DB ']', 0DH
+                01878 
+5D10  4552524F  01879 MSG_ERR_FNF:   DB 'ERROR: File not found', 0DH
+      52 3A 20 46 69 6C 65 20
+      6E 6F 74 20 66 6F 75 6E
+      64 0D                  
+5D26  4552524F  01880 MSG_ERR_ACC:   DB 'ERROR: Cannot open/create file', 0DH
+      52 3A 20 43 61 6E 6E 6F
+      74 20 6F 70 65 6E 2F 63
+      72 65 61 74 65 20 66 69
+      6C 65 0D               
+5D45  4552524F  01881 MSG_ERR_DISK:  DB 'ERROR: Disk full / write error', 0DH
+      52 3A 20 44 69 73 6B 20
+      66 75 6C 6C 20 2F 20 77
+      72 69 74 65 20 65 72 72
+      6F 72 0D               
+5D64  4552524F  01882 MSG_TIMEOUT:   DB 'ERROR: Transfer timed out (max retries)', 0DH
+      52 3A 20 54 72 61 6E 73
+      66 65 72 20 74 69 6D 65
+      64 20 6F 75 74 20 28 6D
+      61 78 20 72 65 74 72 69
+      65 73 29 0D            
+5D8C  4552524F  01883 MSG_CLI_ERR:   DB 'ERROR: Client aborted transfer', 0DH
+      52 3A 20 43 6C 69 65 6E
+      74 20 61 62 6F 72 74 65
+      64 20 74 72 61 6E 73 66
+      65 72 0D               
+5DAB  53657276  01884 MSG_EXIT:      DB 'Server stopped.', 0DH
+      65 72 20 73 74 6F 70 70
+      65 64 2E 0D            
+                01885 
+5DBB  46696C65  01886 ERR_STR_FNF:   DB 'File not found', 0
+      20 6E 6F 74 20 66 6F 75
+      6E 64 00               
+5DCA  41636365  01887 ERR_STR_ACC:   DB 'Access violation', 0
+      73 73 20 76 69 6F 6C 61
+      74 69 6F 6E 00         
+5DDB  4469736B  01888 ERR_STR_DISK:  DB 'Disk full', 0
+      20 66 75 6C 6C 00      
+5DE5  496C6C65  01889 ERR_STR_ILL:   DB 'Illegal TFTP operation', 0
+      67 61 6C 20 54 46 54 50
+      20 6F 70 65 72 61 74 69
+      6F 6E 00               
+                01890 
+                01891 ; --- Server State & Variables ---
+5DFC  FF        01892 TARGET_DRIVE:  DB 0FFH               ; 0FFH = Default DOS drive, else ASCII '0'..'7'
+5DFD  00        01893 HAS_DRV_SPEC:  DB 0                  ; 1 if client filename already specified ':d'
+                01894 
+5DFE  8842      01895 TIMER_ADDR:    DW 4288H              ; Active TIMER$ address (4288H or 4040H)
+5E00  01        01896 TIMER_VALID:   DB 1                  ; 1 = live TIMER$ IRQ verified, 0 = loop fallback
+                01897 
+5E01  00        01898 SRV_STATE:     DB 0                  ; 0=Idle, 1=RRQ, 2=WRQ
+5E02  00        01899 RETRY_CNT:     DB 0
+5E03  00        01900 EOF_FLAG:      DB 0
+5E04  14        01901 IP_HDR_LEN:    DB 20
+5E05            01902 TEMP_IP:       DS 4
+5E09            01903 CLIENT_IP:     DS 4
+5E0D  0000      01904 CLIENT_TID:    DW 0
+5E0F  0100      01905 CUR_BLOCK:     DW 1
+5E11  0000      01906 LAST_ACK_BLK:  DW 0
+5E13  0000      01907 LAST_TX_LEN:   DW 0
+5E15  0000      01908 UDP_LEN_TMP:   DW 0
+5E17  0000      01909 BLK_COUNT:     DW 0
+5E19  00        01910 URX_ERR:       DB 0                  ; Bit 5=Overrun, 4=Framing, 3=Parity
+5E1A  00        01911 RX_CSUM_ERR:   DB 0                  ; Count of incoming packets dropped due to bad checksum
+5E1B            01912 TOTAL_BYTES:   DS 4                  ; 32-bit transferred byte counter
+5E1F            01913 NUM_STR_BUF:   DS 8
+                01914 
+5E27            01915 DOS_FN_BUF:    DS 32
+5E47            01916 DOS_FN_DISP:   DS 32
+5E67            01917 FCB:           DS 32                 ; LDOS File Control Block
+5E87            01918 FCB_BUF:       DS 256                ; 256-byte Disk Sector Buffer
+5F87            01919 TX_BUF:        DS 600                ; Outgoing buffer (20 IP + 8 UDP + 4 TFTP + 512 Data)
+61DF            01920 RX_BUF:        DS 600                ; Incoming buffer (20 IP + 8 UDP + 4 TFTP + 512 Data)
+                01921 
+                01922         END     START
+
+
+ABORT_AND_ACCEP 53E1  ABORT_TRANSFER  5A71  ACCEPT_NEW_REQ  53E4  
+ADD_TOTAL_BYTES 5A31  BCAST_LP        5A57  BLK_COUNT       5E17  
+BUILD_DATA_PKT  5637  CALC_CSUM_LEN   5A93  CALC_SUM_RAW    5A9D  
+CALC_UDP_CSUM   57B0  CHECK_DEST_IP   5A41  CHECK_UART_SUMM 595C  
+CHK_CMD_END     5241  CHK_DRV_DIGIT   5266  CHK_ERR_CSUM    599C  
+CHK_ERR_FRM     5984  CHK_ERR_OVR     5978  CHK_ERR_PAR     5990  
+CHK_EXPECTED_WR 5549  CHK_EXT_DOT     566F  CHK_IP_VER      5322  
+CHK_TRAIL_SP    5281  CHK_UDP_PKT     5347  CLIENT_IP       5E09  
+CLIENT_TID      5E0D  CMD_ERR         528F  CMD_OK          528D  
+CMD_USAGE_ERR   522B  CMP_4BYTES      5BB8  CMP_LP          5BBA  
+COPY_DISP_DONE  56BB  COPY_DISP_LP    56B1  CSUM_EVEN_NC    5AC5  
+CSUM_ODD_NC     5AB6  CSUM_TWO_BYTES  5AB9  CSUM_WORD_LP    5AA0  
+CUR_BLOCK       5E0F  DEC16_DIGIT     5A26  DEC16_SUB_LP    5A28  
+DETECT_TIMER_PT 5291  DOS_CLOSE       4428  DOS_DSPLY       4467  
+DOS_ERROR       4409  DOS_EXIT        402D  DOS_FN_BUF      5E27  
+DOS_FN_DISP     5E47  DOS_FSPEC       441C  DOS_GET         0013  
+DOS_INIT        4420  DOS_KBD         002B  DOS_OPEN        4424  
+DOS_PUT         001B  DO_RETRANSMIT   52F7  DO_STORE_B      5B1A  
+END_UART_WARN   59AC  EOF_FLAG        5E03  ERR_STR_ACC     5DCA  
+ERR_STR_DISK    5DDB  ERR_STR_FNF     5DBB  ERR_STR_ILL     5DE5  
+ERR_STR_LP      5705  EXIT_SERVER     5A81  FCB             5E67  
+FCB_BUF         5E87  FN_PARSE_ERR    56CF  FN_TRANS_END    5692  
+FN_TRANS_LP     5656  GOT_PACKET      5319  HANDLE_ICMP     5877  
+HANDLE_NEW_REQ  53B5  HANDLE_RRQ_PKT  54BD  HANDLE_WRQ_PKT  551E  
+HAS_DRV_SPEC    5DFD  ICMP_ECHO_REPLY 0000  ICMP_ECHO_REQ   0008  
+INIT_RS232      5B3F  IP_HDR_LEN      5E04  IP_PROTO_ICMP   0001  
+IP_PROTO_UDP    0011  LAST_ACK_BLK    5E11  LAST_TX_LEN     5E13  
+MAIN_LOOP       52C3  MSG_ARROW       5CCB  MSG_BANNER      5BEC  
+MSG_BLKS_MID    5CDC  MSG_BYTES_END   5CE4  MSG_CLI_ERR     5D8C  
+MSG_CRLF        5CBA  MSG_CSUM_ERR    5CD4  MSG_DOT         5CD0  
+MSG_DRVCFG      5C59  MSG_DRV_SPEC    5C67  MSG_ERR_ACC     5D26  
+MSG_ERR_CSUM    5D07  MSG_ERR_DISK    5D45  MSG_ERR_END     5D0E  
+MSG_ERR_FNF     5D10  MSG_ERR_FRM     5CFD  MSG_ERR_OVR     5CF8  
+MSG_ERR_PAR     5D02  MSG_EXIT        5DAB  MSG_KB_END      5CEC  
+MSG_LISTEN      5C6F  MSG_NETCFG      5C24  MSG_OK_PRE      5CD6  
+MSG_PING_HDR    5CA2  MSG_PING_TX     5CB8  MSG_RETRY       5CD2  
+MSG_RRQ_TAG     5CBB  MSG_TIMEOUT     5D64  MSG_UART_WARN   5CF1  
+MSG_USAGE       5BCA  MSG_WRQ_TAG     5CC3  NETMASK         5BC6  
+NO_UPCASE       568D  NUM_STR_BUF     5E1F  OUR_IP          5BC2  
+PARSE_CMD_LINE  5234  PARSE_DRV_SPEC  5260  PARSE_D_FLAG    524F  
+PARSE_TFTP_FILE 5646  PING_INLINE_DOT 5905  POLL_NETWORK    52D2  
+PRINT_DEC16     59F0  PRINT_DOT_CHAR  59E9  PRINT_IP        59BA  
+PRINT_LARGE_KB  5940  PRINT_NUM_STR   5A22  PRINT_TRANSFER_ 5919  
+READ_BLK_LP     5620  READ_HIT_EOF    5632  RESET_FN_PTR    5677  
+RETRY_CNT       5E02  RETX_RRQ_DATA   530D  RRQ_ABORT       550C  
+RRQ_COMPLETE    54FC  RRQ_OPEN_FAILED 5461  RS232_RX_TO     5B5C  
+RS232_TX        5B51  RX_BUF          61DF  RX_CSUM_BAD     586A  
+RX_CSUM_ERR     5E1A  RX_DONE         5B39  RX_ESC          5B1F  
+RX_PH_IP_LP     5844  RX_PH_NC1       584F  RX_PH_NC2       585B  
+RX_PH_NC3       5865  RX_RD           5BB4  RX_READY_HW     5B80  
+RX_READY_SW     5B9E  RX_SOFTWARE_TO  5B84  RX_WT_HW        5B74  
+RX_WT_SW        5B91  SEND_ERR_ACCESS 56E9  SEND_ERR_ILLOP  56F0  
+SEND_ERR_NOTFOU 56E2  SEND_NEXT_DATA_ 560A  SEND_PING_FRAME 590B  
+SEND_TFTP_ACK   56D1  SEND_TFTP_ERROR 56F5  SET_HW_TO       5B6C  
+SHR10_LP        5949  SKIP_CMD_SP     5239  SKIP_FLAG_SP    5258  
+SLIP_END        00C0  SLIP_ESC        00DB  SLIP_ESC_END    00DC  
+SLIP_ESC_ESC    00DD  SLIP_RECV       5AFE  SLIP_RX_LP      5B04  
+SLIP_SEND       5ACA  SLIP_TX_LP      5ACF  SLIP_TX_NX      5AF3  
+SRV_STATE       5E01  START           5200  START_RRQ       541D  
+START_WRQ       546A  STATE_IDLE      0000  STATE_RRQ       0001  
+STATE_WRQ       0002  STORE_B         5B10  STORE_FN_CHAR   5683  
+STORE_UDP_CSUM  57EA  STRIP_ZERO_LP   5A16  SUMMARY_DONE    59B3  
+TARGET_DRIVE    5DFC  TEMP_IP         5E05  TERMINATE_DOS_F 56A8  
+TEST_TICK_ADDR  52B0  TEST_TICK_LP    52B5  TFTP_ACK        0004  
+TFTP_DATA       0003  TFTP_ERR        0005  TFTP_RRQ        0001  
+TFTP_SERVER_POR 0045  TFTP_WRQ        0002  TICK_ACTIVE     52C1  
+TIMER_ADDR      5DFE  TIMER_FOUND     52A6  TIMER_VALID     5E00  
+TOTAL_BYTES     5E1B  TX_BUF          5F87  TX_ESC_END      5ADD  
+TX_ESC_ESC      5AE9  TX_WT           5B52  UART_BAUD       00E9  
+UART_CTRL       00EA  UART_DATA       00EB  UART_RESET      00E8  
+UDP_LEN_OK      582C  UDP_LEN_TMP     5E15  UDP_PH_IP_LP    57BF  
+UDP_PH_NC1      57CA  UDP_PH_NC2      57D6  UDP_PH_NC3      57DE  
+UNESC_END       5B31  UNESC_ESC       5B35  URX_ERR         5E19  
+URX_GET         5BA2  VERIFY_RX_CSUMS 57F3  WRAP_AND_SEND_U 571D  
+WRQ_ABORT       55F8  WRQ_BLOCK_WRITT 557F  WRQ_DISK_FULL   55DD  
+WRQ_DISK_LP     556F  WRQ_FINAL_BLOCK 55B1  WRQ_INIT_FAILED 54B4  
+
